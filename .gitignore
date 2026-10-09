@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyCharm
+.idea/
+
+# Environment
+.env
+.env.*
+
+# Machine learning
+*.h5
+*.keras
+*.tflite
+*.onnx
+
+# System
+.DS_Store
+Thumbs.db
+
+# Flutter (na przyszłość)
+.dart_tool/
+build/
