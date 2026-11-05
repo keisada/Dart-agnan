@@ -1,21 +1,50 @@
 # Python
 .venv/
+venv/
+ENV/
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 .pytest_cache/
 
-# PyCharm
+# PyCharm / VS Code / IDE
 .idea/
+.vscode/
+*.swp
 
 # Environment
 .env
 .env.*
 
-# Machine learning
+# Machine Learning - Ciężkie wagi eksperymentalne
 *.h5
-*.keras
 *.tflite
 *.onnx
+*.pt
+*.pth
+*.pkl
+
+# Zezwalamy na główny wytrenowany model projektu
+!dart_unet_model.keras
+!backend/dart_unet_model.keras
+
+# Zbiory danych i zdjęcia (nie commitujemy setek zdjęć)
+raw_images/
+**/raw_images/
+dataset/
+**/dataset/
+*.zip
+*.tar
+*.tar.gz
+
+# Wygenerowane obrazy testowe, podglądy i diagnostyka
+*turn_result*.jpg
+*turn_result*.png
+*detection_test_result*.jpg
+*diagnose_sample*.jpg
+*preview_heatmap_check*.jpg
+preview_sample.jpg
+debug_output.txt
 
 # System
 .DS_Store
