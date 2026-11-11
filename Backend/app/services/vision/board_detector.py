@@ -90,7 +90,6 @@ def detect_board(image_path: str):
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Podaj ścieżkę do zdjęcia")
         sys.exit(1)
 
     detect_board(sys.argv[1])

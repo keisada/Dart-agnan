@@ -22,7 +22,7 @@ def select_points(image):
         raise ValueError("zaznacz 4 punkty")
     return np.array(points, dtype =np.float32)
 
-def normalize_board(image,source_points,size = 800):
+def normalize_board(image,source_points,size = 1000):
     center = size / 2
     r = size * 0.425
 
