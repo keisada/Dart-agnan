@@ -1,60 +1,89 @@
-import sys
-from pathlib import Path
+
 import cv2
 import numpy as np
-import matplotlib
 
-matplotlib.use("TkAgg")
 
-import matplotlib.pyplot as plt
+def normalize_board(
+    image: np.ndarray,
+    source_points: list | np.ndarray,
+    size: int = 1000
+) -> tuple[np.ndarray, np.ndarray]:
 
-def select_points(image):
-    rgb = cv2.cvtColor(image,cv2.COLOR_BGR2RGB)
-    fig,ax = plt.subplots(figsize = (8,8))
-    ax.imshow(rgb)
+    if not isinstance(image, np.ndarray) or image.size == 0:
+        raise ValueError("Nieprawidłowy obraz")
 
-    ax.set_title("klikaj zewnętrzne double 20 6 3 11")
-    points = plt.ginput(4,timeout=0)
+    if image.ndim not in (2, 3):
+        raise ValueError("Nieprawidłowe wymiary obrazu")
 
-    plt.close(fig)
+    height, width = image.shape[:2]
 
-    if len(points) != 4:
-        raise ValueError("zaznacz 4 punkty")
-    return np.array(points, dtype =np.float32)
+    if not isinstance(size, int) or not 256 <= size <= 2048:
+        raise ValueError(
+            "Rozmiar musi wynosić od 256 do 2048"
+        )
 
-def normalize_board(image,source_points,size = 800):
+    try:
+        points = np.asarray(
+            source_points,
+            dtype=np.float32
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Punkty muszą zawierać liczby"
+        ) from exc
+
+    if points.shape != (4, 2):
+        raise ValueError(
+            "Musisz podać dokładnie 4 punkty (x, y)"
+        )
+
+    if not np.isfinite(points).all():
+        raise ValueError(
+            "Współrzędne muszą być skończonymi liczbami"
+        )
+
+    if (
+        np.any(points[:, 0] < 0)
+        or np.any(points[:, 0] >= width)
+        or np.any(points[:, 1] < 0)
+        or np.any(points[:, 1] >= height)
+    ):
+        raise ValueError(
+            "Punkty znajdują się poza zdjęciem"
+        )
+
+    contour = points.reshape(4, 1, 2)
+
+    if not cv2.isContourConvex(contour):
+        raise ValueError(
+            "Punkty nie tworzą wypukłego czworokąta"
+        )
+
+    if cv2.contourArea(contour) < width * height * 0.001:
+        raise ValueError(
+            "Punkty są zbyt blisko siebie"
+        )
+
     center = size / 2
-    r = size * 0.425
 
-    dest_points = np.array([
-        [center, center - r],
-        [center + r, center],
-        [center, center + r],
-        [center - r, center]
-    ],dtype= np.float32)
+    radius = size * 0.425
 
-    m = cv2.getPerspectiveTransform(source_points,dest_points)
-    correct = cv2.warpPerspective(image,m,(size,size))
-    return correct, m
+    destination_points = np.array([
+        [center, center - radius],
+        [center + radius, center],
+        [center, center + radius],
+        [center - radius, center]
+    ], dtype=np.float32)
 
+    matrix = cv2.getPerspectiveTransform(
+        points,
+        destination_points
+    )
 
-def main(image_path:str):
-    image = cv2.imread(image_path)
-    if image is None:
-        return None
+    corrected = cv2.warpPerspective(
+        image,
+        matrix,
+        (size, size)
+    )
 
-    points = select_points(image)
-
-    correct, matrix = normalize_board(image,points)
-
-    directory = Path(image_path).parent
-    out = directory / "normalize.jpg"
-
-    cv2.imwrite(str(out),correct)
-
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit(1)
-
-    main(sys.argv[1])
-
+    return corrected, matrix
