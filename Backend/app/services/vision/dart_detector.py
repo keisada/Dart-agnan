@@ -4,22 +4,31 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app.services.vision.dart_tip_model import (
+    MIN_CANDIDATE_PEAK,
+    MIN_RELIABLE_PEAK,
+    DartPeak,
+    find_local_peaks,
+)
 
-def detect_dart(before_path: str, after_path: str):
-    before = cv2.imread(before_path)
-    after = cv2.imread(after_path)
 
-    if before is None or after is None:
-        raise ValueError("Nie można wczytać zdjęcia przed lub po rzucie")
+class ImageAlignmentError(ValueError):
+    pass
 
+
+def estimate_alignment(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarray, int, int]:
+    """Return the before-to-after homography in the original image coordinates."""
     if before.shape != after.shape:
         raise ValueError("Zdjęcia muszą mieć taką samą rozdzielczość")
 
     height, width = before.shape[:2]
     scale = min(1.0, 1000 / max(width, height))
-    new_size = (round(width * scale), round(height * scale))
-    before = cv2.resize(before, new_size)
-    after = cv2.resize(after, new_size)
+    scaled_width = max(1, round(width * scale))
+    scaled_height = max(1, round(height * scale))
+    if scale < 1:
+        new_size = (scaled_width, scaled_height)
+        before = cv2.resize(before, new_size, interpolation=cv2.INTER_AREA)
+        after = cv2.resize(after, new_size, interpolation=cv2.INTER_AREA)
 
     gray_before = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY)
     gray_after = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY)
@@ -29,7 +38,7 @@ def detect_dart(before_path: str, after_path: str):
     kp_after, des_after = sift.detectAndCompute(gray_after, None)
 
     if des_before is None or des_after is None:
-        raise ValueError("SIFT nie znalazł wystarczającej liczby cech")
+        raise ImageAlignmentError("SIFT nie znalazł wystarczającej liczby cech")
 
     matcher = cv2.BFMatcher(cv2.NORM_L2)
     pairs = matcher.knnMatch(des_before, des_after, k=2)
@@ -42,8 +51,8 @@ def detect_dart(before_path: str, after_path: str):
             if first.distance < 0.70 * second.distance:
                 good_matches.append(first)
 
-    if len(good_matches) < 12:
-        raise ValueError("Za mało dopasowań do wyrównania zdjęć")
+    if len(good_matches) < 20:
+        raise ImageAlignmentError("Za mało dopasowań do wyrównania zdjęć")
 
     source_points = np.float32([
         kp_before[m.queryIdx].pt for m in good_matches
@@ -57,29 +66,80 @@ def detect_dart(before_path: str, after_path: str):
         source_points, target_points, cv2.RANSAC, 4.0
     )
 
-    if matrix is None or inlier_mask is None or int(inlier_mask.sum()) < 20:
-        raise ValueError("Nie udało się wiarygodnie wyrównać zdjęć")
+    inliers = int(inlier_mask.sum()) if inlier_mask is not None else 0
+    if (
+        matrix is None
+        or not np.isfinite(matrix).all()
+        or inliers < 20
+        or inliers / len(good_matches) < 0.35
+        or np.linalg.matrix_rank(matrix) != 3
+    ):
+        raise ImageAlignmentError("Nie udało się wiarygodnie wyrównać zdjęć")
 
-    out_h, out_w = gray_after.shape
-    aligned_before = cv2.warpPerspective(before, matrix, (out_w, out_h))
+    # OpenCV resizes pixel centers, and rounded dimensions can scale each axis differently.
+    sx, sy = scaled_width / width, scaled_height / height
+    resize = np.array([[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]])
+    return np.linalg.inv(resize) @ matrix @ resize, len(good_matches), inliers
 
-    valid = cv2.warpPerspective(
-        np.full(gray_before.shape, 255, dtype=np.uint8),
-        matrix,
-        (out_w, out_h),
-    )
-    valid = cv2.erode(valid, np.ones((5, 5), dtype=np.uint8))
 
+def difference_mask(aligned_before: np.ndarray, after: np.ndarray, valid: np.ndarray) -> np.ndarray:
     aligned_gray = cv2.cvtColor(aligned_before, cv2.COLOR_BGR2GRAY)
     aligned_gray = cv2.GaussianBlur(aligned_gray, (3, 3), 0)
-    after_gray = cv2.GaussianBlur(gray_after, (3, 3), 0)
+    after_gray = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY)
+    after_gray = cv2.GaussianBlur(after_gray, (3, 3), 0)
 
     difference = cv2.absdiff(aligned_gray, after_gray)
     _, mask = cv2.threshold(difference, 25, 255, cv2.THRESH_BINARY)
     mask = cv2.bitwise_and(mask, valid)
-    mask = cv2.morphologyEx(
+    return cv2.morphologyEx(
         mask, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8)
     )
+
+
+def find_new_tip(
+    before_heatmap: np.ndarray,
+    after_heatmap: np.ndarray,
+    valid: np.ndarray,
+    changed: np.ndarray,
+) -> tuple[DartPeak | None, str | None]:
+    visible_after = after_heatmap[valid]
+    if not visible_after.size or float(np.ptp(visible_after)) < MIN_CANDIDATE_PEAK:
+        return None, "tipNotLocalized"
+
+    neighborhood = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+    nearby_change = cv2.dilate(changed, neighborhood) > 0
+    before_support = cv2.dilate(np.where(valid, before_heatmap, 0.0), neighborhood)
+    new_signal = before_support < np.minimum(MIN_RELIABLE_PEAK, after_heatmap * 0.5)
+    candidates = find_local_peaks(
+        np.where(valid, after_heatmap, 0.0),
+        max_darts=2,
+        candidate_mask=valid & nearby_change & new_signal,
+    )
+    if not candidates or candidates[0][2] < MIN_RELIABLE_PEAK:
+        return None, "tipNotLocalized"
+    if len(candidates) > 1 and candidates[1][2] >= MIN_RELIABLE_PEAK:
+        return None, "multipleCandidateTips"
+    return candidates[0], None
+
+
+def detect_dart(before_path: str, after_path: str):
+    before = cv2.imread(before_path)
+    after = cv2.imread(after_path)
+    if before is None or after is None:
+        raise ValueError("Nie można wczytać zdjęcia przed lub po rzucie")
+    if before.shape != after.shape:
+        raise ValueError("Zdjęcia muszą mieć taką samą rozdzielczość")
+
+    height, width = before.shape[:2]
+    scale = min(1.0, 1000 / max(width, height))
+    new_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    before = cv2.resize(before, new_size)
+    after = cv2.resize(after, new_size)
+    matrix, matches, inliers = estimate_alignment(before, after)
+    aligned_before = cv2.warpPerspective(before, matrix, new_size)
+    valid = cv2.warpPerspective(np.full(before.shape[:2], 255, dtype=np.uint8), matrix, new_size)
+    valid = cv2.erode(valid, np.ones((5, 5), dtype=np.uint8))
+    mask = difference_mask(aligned_before, after, valid)
 
     contours, _ = cv2.findContours(
         mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
@@ -125,8 +185,8 @@ def detect_dart(before_path: str, after_path: str):
     cv2.imwrite(str(directory / "difference_aligned.jpg"), mask)
     cv2.imwrite(str(directory / "dart_candidates_aligned.jpg"), result)
 
-    print(f"Dopasowania SIFT: {len(good_matches)}")
-    print(f"Zgodne punkty RANSAC: {int(inlier_mask.sum())}")
+    print(f"Dopasowania SIFT: {matches}")
+    print(f"Zgodne punkty RANSAC: {inliers}")
     print(f"Obszary zmian: {len(candidates)} (to nie musi oznaczać liczby lotek)")
     print(f"Wyniki zapisano w: {directory}")
     return candidates

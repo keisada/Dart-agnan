@@ -2,6 +2,7 @@
 import sys
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -165,7 +166,14 @@ def calibrate_rings(image):
     return radii
 
 
-def calculate_score(x, y, center, radii):
+class HitScore(NamedTuple):
+    field: str
+    sector: int | str
+    multiplier: int
+    score: int
+
+
+def score_hit(x, y, center, radii) -> HitScore:
     dx = x - center[0]
     dy = y - center[1]
 
@@ -173,15 +181,15 @@ def calculate_score(x, y, center, radii):
 
     # Bull 50
     if distance <= radii["bull_inner"]:
-        return "BULL", 50
+        return HitScore("BULL", "BULL", 2, 50)
 
     # Bull 25
     if distance <= radii["bull_outer"]:
-        return "OUTER BULL", 25
+        return HitScore("OUTER BULL", "BULL", 1, 25)
 
     # Poza punktowanym obszarem
     if distance > radii["double_outer"]:
-        return "MISS", 0
+        return HitScore("MISS", 0, 0, 0)
 
     # Kąt od góry, zgodnie z ruchem zegara
     angle = (
@@ -199,17 +207,22 @@ def calculate_score(x, y, center, radii):
         radii["double_inner"] <= distance <=
         radii["double_outer"]
     ):
-        return f"D{sector}", sector * 2
+        return HitScore(f"D{sector}", sector, 2, sector * 2)
 
     # Triple
     if (
         radii["triple_inner"] <= distance <=
         radii["triple_outer"]
     ):
-        return f"T{sector}", sector * 3
+        return HitScore(f"T{sector}", sector, 3, sector * 3)
 
     # Single
-    return f"S{sector}", sector
+    return HitScore(f"S{sector}", sector, 1, sector)
+
+
+def calculate_score(x, y, center, radii):
+    hit = score_hit(x, y, center, radii)
+    return hit.field, hit.score
 
 
 def main(image_path):
