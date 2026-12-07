@@ -33,6 +33,7 @@ class ThrowAnalysis {
     required this.sector,
     required this.multiplier,
     required this.imageHit,
+    this.tipSource,
   });
 
   final String status;
@@ -42,6 +43,7 @@ class ThrowAnalysis {
   final String? sector;
   final int? multiplier;
   final Offset? imageHit;
+  final String? tipSource;
 
   bool get isDouble => multiplier == 2;
 
@@ -77,6 +79,7 @@ class ThrowAnalysis {
           sector: sector is int || sector == 'BULL' ? sector.toString() : null,
           multiplier: multiplier is int ? multiplier : null,
           imageHit: imageHit,
+          tipSource: json['tipSource'] == 'geometry' ? 'geometry' : null,
         );
       }
       if ((status == 'noNewDart' || status == 'uncertain') && score == null) {
@@ -168,7 +171,12 @@ class DartApi {
         _endpoint('score'),
         abortTrigger: abort,
       )..fields['calibrationId'] = calibration.id;
-      for (final (name, photo) in [('before', before), ('after', after)]) {
+      for (final (name, photo) in [
+        ('before', before),
+        ('after', after),
+        if (!identical(before, calibration.photo))
+          ('reference', calibration.photo),
+      ]) {
         if (photo.bytes.length > 15 * 1024 * 1024) {
           throw const DartApiException('Rozmiar zdjęcia przekracza 15 MB.');
         }

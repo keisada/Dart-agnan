@@ -108,7 +108,9 @@ def find_new_tip(
 
     neighborhood = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
     nearby_change = cv2.dilate(changed, neighborhood) > 0
-    before_support = cv2.dilate(np.where(valid, before_heatmap, 0.0), neighborhood)
+    # Matching an old tip needs less tolerance than linking a tip to the shaft.
+    tip_neighborhood = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    before_support = cv2.dilate(np.where(valid, before_heatmap, 0.0), tip_neighborhood)
     new_signal = before_support < np.minimum(MIN_RELIABLE_PEAK, after_heatmap * 0.5)
     candidates = find_local_peaks(
         np.where(valid, after_heatmap, 0.0),

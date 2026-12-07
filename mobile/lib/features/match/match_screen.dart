@@ -337,6 +337,8 @@ class _MatchScreenState extends State<MatchScreen> {
     if (_busy) const Text('Trwa analiza zdjęć…'),
     if (_analysis case final ThrowAnalysis analysis)
       Text(_statusText(analysis)),
+    if (_analysis?.tipSource == 'geometry')
+      const Text('Grot oszacowano z kształtu lotki. Sprawdź zaznaczony punkt.'),
     if (_pending case final DartThrow dart)
       Text(
         '${_edited ? 'Wynik ręczny' : 'Wynik z analizy'}: ${dart.points} pkt',

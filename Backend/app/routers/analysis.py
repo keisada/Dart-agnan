@@ -63,6 +63,7 @@ class ThrowScoreResponse(BaseModel):
     hit: CalibrationPoint | None
     imageHit: CalibrationPoint | None
     peakStrength: float | None
+    tipSource: Literal["model", "geometry"] | None = None
 
 
 @router.post("/calibrate")
@@ -274,18 +275,23 @@ async def score_single_throw(
     before: UploadFile = File(..., description="Zdjęcie tarczy przed rzutem, zgodne z kalibracją"),
     after: UploadFile = File(..., description="Zdjęcie tarczy po jednym rzucie, w tej samej rozdzielczości"),
     calibrationId: str = Form(...),
+    reference: UploadFile | None = File(None, description="Oryginalne zdjęcie użyte do kalibracji, jeśli `before` to późniejszy kadr"),
 ):
     """Policz punkty tylko dla nowej lotki.
 
     `hit` oznacza piksele wyprostowanej tarczy 1000×1000, a `imageHit` piksele zdjęcia
     `after`. Przy `noNewDart` lub `uncertain` wynik `score` ma wartość `null`.
     Wykryte trafienie poza punktowanym obszarem ma `detected: true` i `score: 0`.
+    `tipSource: geometry` oznacza oszacowanie na podstawie kształtu zmiany.
     """
     before_image = await _read_image(before)
     after_image = await _read_image(after)
     calibration_id, points, size = _load_calibration(calibrationId)
     _validate_resolution(before_image, size)
     _validate_resolution(after_image, size)
-    result = await _run_analysis(score_throw, before_image, after_image, points)
+    reference_image = None if reference is None else await _read_image(reference)
+    if reference_image is not None:
+        _validate_resolution(reference_image, size)
+    result = await _run_analysis(score_throw, before_image, after_image, points, reference_image)
 
     return {"success": True, "calibrationId": calibration_id, **result}
