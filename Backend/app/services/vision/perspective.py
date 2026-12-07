@@ -3,6 +3,9 @@ import cv2
 import numpy as np
 
 
+DOUBLE_OUTER_RADIUS_RATIO = 0.425
+
+
 def normalize_board(
     image: np.ndarray,
     source_points: list | np.ndarray,
@@ -66,7 +69,7 @@ def normalize_board(
 
     center = size / 2
 
-    radius = size * 0.425
+    radius = size * DOUBLE_OUTER_RADIUS_RATIO
 
     destination_points = np.array([
         [center, center - radius],

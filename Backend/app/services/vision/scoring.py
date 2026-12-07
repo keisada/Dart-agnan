@@ -91,6 +91,17 @@ def detect_ring(mask, cx, cy, radius_min, radius_max):
     return int(radii[start]), int(radii[end])
 
 
+def standard_radii(double_outer):
+    return {
+        "triple_inner": double_outer * 97.0 / 170.0,
+        "triple_outer": double_outer * 107.0 / 170.0,
+        "double_inner": double_outer * 162.0 / 170.0,
+        "double_outer": double_outer,
+        "bull_inner": double_outer * 6.35 / 170.0,
+        "bull_outer": double_outer * 15.9 / 170.0
+    }
+
+
 def calibrate_rings(image):
     height, width = image.shape[:2]
 
@@ -149,14 +160,9 @@ def calibrate_rings(image):
             "Wykryte pierścienie mają niewłaściwą kolejność"
         )
 
-    return {
-        "triple_inner": triple_inner,
-        "triple_outer": triple_outer,
-        "double_inner": double_inner,
-        "double_outer": double_outer,
-        "bull_inner": double_outer * 6.35 / 170.0,
-        "bull_outer": double_outer * 15.9 / 170.0
-    }
+    radii = standard_radii(double_outer)
+    radii.update(triple_inner=triple_inner, triple_outer=triple_outer, double_inner=double_inner)
+    return radii
 
 
 def calculate_score(x, y, center, radii):
