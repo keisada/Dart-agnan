@@ -2,6 +2,7 @@
 import json
 import logging
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 import cv2
@@ -10,7 +11,8 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.services.analysis_service import analyze_board
+from app.services.analysis_service import analyze_board, score_throw
+from app.services.vision.dart_detector import ImageAlignmentError
 from app.services.vision.dart_tip_model import DartTipModelError
 
 
@@ -46,6 +48,21 @@ class CalibrationRequest(BaseModel):
             "w kolejności 20, 6, 3, 11."
         )
     )
+
+
+class ThrowScoreResponse(BaseModel):
+    success: bool
+    calibrationId: str
+    detected: bool
+    detectionStatus: Literal["detected", "noNewDart", "uncertain"]
+    detectionReason: str | None
+    field: str | None
+    sector: int | Literal["BULL"] | None
+    multiplier: int | None
+    score: int | None
+    hit: CalibrationPoint | None
+    imageHit: CalibrationPoint | None
+    peakStrength: float | None
 
 
 @router.post("/calibrate")
@@ -117,26 +134,13 @@ async def calibrate_board(data: CalibrationRequest):
     }
 
 
-@router.post("/analyze")
-async def analyze_image(
-    file: UploadFile = File(...),
-    calibrationId: str = Form(...)
-):
-    """Policz punkty ze zdjęcia wykonanego z tej samej pozycji co kalibracja.
-
-    `impact` jest w pikselach zdjęcia, a `normalizedImpact` w pikselach wyprostowanej
-    tarczy. Elementy `darts` są uporządkowane według siły pików modelu.
-
-    `detectionStatus` przyjmuje `detected`, `noDarts` lub `uncertain`. Przy wyniku
-    `uncertain` pole `detectionReason` opisuje przyczynę, a `totalScore` ma wartość `null`.
-    """
-    if file.content_type not in ALLOWED:
-        raise HTTPException(
-            status_code=415,
-            detail="Dozwolone formaty: JPG i PNG"
-        )
-
+async def _read_image(file: UploadFile) -> np.ndarray:
     try:
+        if file.content_type not in ALLOWED:
+            raise HTTPException(
+                status_code=415,
+                detail="Dozwolone formaty: JPG i PNG"
+            )
         contents = await file.read(MAX_SIZE + 1)
     finally:
         await file.close()
@@ -172,10 +176,12 @@ async def analyze_image(
             detail="Nie udało się odczytać zdjęcia"
         )
 
-    height, width = image.shape[:2]
+    return image
 
+
+def _load_calibration(calibration_id: str) -> tuple[str, list, tuple[int, int]]:
     try:
-        calibration_id = UUID(calibrationId).hex
+        calibration_id = UUID(calibration_id).hex
     except ValueError:
         raise HTTPException(
             status_code=400,
@@ -205,29 +211,51 @@ async def analyze_image(
             detail="Nie udało się odczytać kalibracji"
         )
 
-    if (
-        width != calibration_width
-        or height != calibration_height
-    ):
+    return calibration_id, points, (calibration_width, calibration_height)
+
+
+def _validate_resolution(image: np.ndarray, calibration_size: tuple[int, int]) -> None:
+    height, width = image.shape[:2]
+    if (width, height) != calibration_size:
         raise HTTPException(
             status_code=400,
             detail="Rozdzielczość zdjęcia nie zgadza się z kalibracją"
         )
 
+
+async def _run_analysis(operation, *args) -> dict:
     try:
-        result = await run_in_threadpool(
-            analyze_board,
-            image,
-            points
-        )
+        return await run_in_threadpool(operation, *args)
     except DartTipModelError as error:
         logger.exception("Błąd modelu grotów lotek")
         raise HTTPException(status_code=503, detail=str(error)) from error
+    except ImageAlignmentError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except (ValueError, cv2.error) as error:
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
+
+
+@router.post("/analyze")
+async def analyze_image(
+    file: UploadFile = File(...),
+    calibrationId: str = Form(...)
+):
+    """Policz punkty ze zdjęcia wykonanego z tej samej pozycji co kalibracja.
+
+    `impact` jest w pikselach zdjęcia, a `normalizedImpact` w pikselach wyprostowanej
+    tarczy. Elementy `darts` są uporządkowane według siły pików modelu.
+
+    `detectionStatus` przyjmuje `detected`, `noDarts` lub `uncertain`. Przy wyniku
+    `uncertain` pole `detectionReason` opisuje przyczynę, a `totalScore` ma wartość `null`.
+    """
+    image = await _read_image(file)
+    calibration_id, points, size = _load_calibration(calibrationId)
+    _validate_resolution(image, size)
+    result = await _run_analysis(analyze_board, image, points)
+    height, width = image.shape[:2]
 
     return {
         "success": True,
@@ -239,3 +267,25 @@ async def analyze_image(
         "analysisStatus": "completed",
         **result
     }
+
+
+@router.post("/score", response_model=ThrowScoreResponse)
+async def score_single_throw(
+    before: UploadFile = File(..., description="Zdjęcie tarczy przed rzutem, zgodne z kalibracją"),
+    after: UploadFile = File(..., description="Zdjęcie tarczy po jednym rzucie, w tej samej rozdzielczości"),
+    calibrationId: str = Form(...),
+):
+    """Policz punkty tylko dla nowej lotki.
+
+    `hit` oznacza piksele wyprostowanej tarczy 1000×1000, a `imageHit` piksele zdjęcia
+    `after`. Przy `noNewDart` lub `uncertain` wynik `score` ma wartość `null`.
+    Wykryte trafienie poza punktowanym obszarem ma `detected: true` i `score: 0`.
+    """
+    before_image = await _read_image(before)
+    after_image = await _read_image(after)
+    calibration_id, points, size = _load_calibration(calibrationId)
+    _validate_resolution(before_image, size)
+    _validate_resolution(after_image, size)
+    result = await _run_analysis(score_throw, before_image, after_image, points)
+
+    return {"success": True, "calibrationId": calibration_id, **result}

@@ -32,7 +32,9 @@ class DartTipPrediction:
     reason: str | None = None
 
 
-def find_local_peaks(heatmap, min_val=MIN_CANDIDATE_PEAK, min_dist=15, max_darts=MAX_DARTS):
+def find_local_peaks(
+    heatmap, min_val=MIN_CANDIDATE_PEAK, min_dist=15, max_darts=MAX_DARTS, *, candidate_mask=None
+):
     h_max = float(np.max(heatmap))
     if h_max < min_val:
         return []
@@ -40,7 +42,10 @@ def find_local_peaks(heatmap, min_val=MIN_CANDIDATE_PEAK, min_dist=15, max_darts
     kernel = np.ones((7, 7), dtype=np.uint8)
     dilated = cv2.dilate(heatmap.astype(np.float32), kernel)
     threshold = max(min_val, h_max * 0.25)
-    peak_ys, peak_xs = np.where((heatmap == dilated) & (heatmap >= threshold))
+    maxima = (heatmap == dilated) & (heatmap >= threshold)
+    if candidate_mask is not None:
+        maxima &= candidate_mask
+    peak_ys, peak_xs = np.where(maxima)
     candidates = [
         (int(x), int(y), float(heatmap[y, x])) for x, y in zip(peak_xs, peak_ys)
     ]
