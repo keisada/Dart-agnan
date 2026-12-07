@@ -1,5 +1,6 @@
 
 import json
+import logging
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -7,14 +8,17 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from app.services.analysis_service import analyze_board
+from app.services.vision.dart_tip_model import DartTipModelError
 
 
 router = APIRouter(
     prefix="/api",
     tags=["Analysis"]
 )
+logger = logging.getLogger(__name__)
 
 MAX_SIZE = 15 * 1024 * 1024
 ALLOWED = {"image/jpeg", "image/png"}
@@ -36,7 +40,11 @@ class CalibrationRequest(BaseModel):
     imageHeight: int = Field(gt=0)
     points: list[CalibrationPoint] = Field(
         min_length=4,
-        max_length=4
+        max_length=4,
+        description=(
+            "Środki sektorów na zewnętrznej krawędzi pierścienia double, "
+            "w kolejności 20, 6, 3, 11."
+        )
     )
 
 
@@ -114,6 +122,14 @@ async def analyze_image(
     file: UploadFile = File(...),
     calibrationId: str = Form(...)
 ):
+    """Policz punkty ze zdjęcia wykonanego z tej samej pozycji co kalibracja.
+
+    `impact` jest w pikselach zdjęcia, a `normalizedImpact` w pikselach wyprostowanej
+    tarczy. Elementy `darts` są uporządkowane według siły pików modelu.
+
+    `detectionStatus` przyjmuje `detected`, `noDarts` lub `uncertain`. Przy wyniku
+    `uncertain` pole `detectionReason` opisuje przyczynę, a `totalScore` ma wartość `null`.
+    """
     if file.content_type not in ALLOWED:
         raise HTTPException(
             status_code=415,
@@ -199,10 +215,14 @@ async def analyze_image(
         )
 
     try:
-        result = analyze_board(
+        result = await run_in_threadpool(
+            analyze_board,
             image,
             points
         )
+    except DartTipModelError as error:
+        logger.exception("Błąd modelu grotów lotek")
+        raise HTTPException(status_code=503, detail=str(error)) from error
     except (ValueError, cv2.error) as error:
         raise HTTPException(
             status_code=400,
@@ -216,6 +236,6 @@ async def analyze_image(
             "width": width,
             "height": height
         },
-        "analysisStatus": "prototype",
+        "analysisStatus": "completed",
         **result
     }
