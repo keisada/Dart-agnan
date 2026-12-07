@@ -59,6 +59,26 @@ class ScoreThrowTest(TestCase):
         self.assertEqual(result["detectionReason"], "tipNotLocalized")
         self.assertIsNone(result["score"])
 
+    @patch("app.services.analysis_service.predict_heatmap")
+    @patch("app.services.analysis_service.estimate_alignment")
+    def test_reference_corrects_a_shifted_baseline_on_later_throws(self, align, predict):
+        reference = np.full((768, 1024, 3), 90, dtype=np.uint8)
+        shift = np.float64([[1, 0, 40], [0, 1, 30], [0, 0, 1]])
+        before = cv2.warpPerspective(reference, shift, (1024, 768))
+        after = before.copy()
+        cv2.line(after, (540, 200), (610, 220), (250, 250, 250), 8)
+        align.side_effect = [(shift, 100, 95), (np.eye(3), 100, 95)]
+        empty = np.zeros((TARGET_SIZE, TARGET_SIZE), dtype=np.float32)
+        hit = empty.copy()
+        hit[125, 256] = 0.9
+        predict.side_effect = [empty, hit]
+
+        result = score_throw(before, after, self.points, reference)
+
+        self.assertEqual(result["field"], "T20")
+        self.assertAlmostEqual(result["imageHit"]["x"], 540.45, places=2)
+        self.assertAlmostEqual(result["imageHit"]["y"], 199.73, places=2)
+
     def test_sift_recovers_full_resolution_coordinates_on_sample_photo(self):
         sample = Path(__file__).resolve().parents[1] / "data" / "dartboard.jpg"
         before = cv2.imread(str(sample))

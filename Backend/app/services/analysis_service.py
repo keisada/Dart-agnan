@@ -2,7 +2,8 @@ import cv2
 import numpy as np
 
 from app.services.vision.board_detector import detect_board
-from app.services.vision.dart_detector import difference_mask, estimate_alignment, find_new_tip
+from app.services.vision.dart_detector import estimate_alignment, find_new_tip
+from app.services.vision.dart_geometry import board_changes, estimate_tip_from_shape
 from app.services.vision.dart_tip_model import TARGET_SIZE, interpret_heatmap, predict_heatmap
 from app.services.vision.perspective import DOUBLE_OUTER_RADIUS_RATIO, normalize_board
 from app.services.vision.scoring import calculate_score, calibrate_rings, score_hit, standard_radii
@@ -84,17 +85,32 @@ def _unscored_throw(status: str, reason: str) -> dict:
         "hit": None,
         "imageHit": None,
         "peakStrength": None,
+        "tipSource": None,
     }
 
 
-def score_throw(before: np.ndarray, after: np.ndarray, calibration_points: list) -> dict:
+def score_throw(
+    before: np.ndarray,
+    after: np.ndarray,
+    calibration_points: list,
+    reference: np.ndarray | None = None,
+) -> dict:
     if before.shape != after.shape:
         raise ValueError("Zdjęcia muszą mieć taką samą rozdzielczość")
-    normalized_before, before_to_board = normalize_board(before, calibration_points)
+    if reference is not None and reference.shape != before.shape:
+        raise ValueError("Zdjęcie kalibracyjne musi mieć taką samą rozdzielczość")
+    calibration_image = before if reference is None else reference
+    normalized_before, before_to_board = normalize_board(calibration_image, calibration_points)
     if np.array_equal(before, after):
         return _unscored_throw("noNewDart", "noImageChange")
 
     size = normalized_before.shape[0]
+    # The next throw's baseline is the previous after image. Its pixel
+    # coordinates may have moved relative to the original calibration photo.
+    if reference is not None and not np.array_equal(reference, before):
+        reference_to_before, _, _ = estimate_alignment(reference, before)
+        before_to_board = before_to_board @ np.linalg.inv(reference_to_before)
+        normalized_before = cv2.warpPerspective(before, before_to_board, (size, size))
     before_to_after, _, _ = estimate_alignment(before, after)
     after_to_board = before_to_board @ np.linalg.inv(before_to_after)
     normalized_after = cv2.warpPerspective(after, after_to_board, (size, size))
@@ -106,29 +122,31 @@ def score_throw(before: np.ndarray, after: np.ndarray, calibration_points: list)
     if overlap < 0.70 * cv2.countNonZero(before_coverage):
         return _unscored_throw("uncertain", "insufficientOverlap")
 
-    # Exclude tiny isolated differences, including noise from registration and JPEG compression.
-    mask = difference_mask(normalized_before, normalized_after, common)
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
-    significant = stats[:, cv2.CC_STAT_AREA] >= 60
-    significant[0] = False
-    changed = np.where(significant[labels], 255, 0).astype(np.uint8)
+    valid = _heatmap_coverage(common)
+    frame_size = (TARGET_SIZE, TARGET_SIZE)
+    model_before = cv2.resize(normalized_before, frame_size, interpolation=cv2.INTER_AREA)
+    model_after = cv2.resize(normalized_after, frame_size, interpolation=cv2.INTER_AREA)
+    changed, evidence = board_changes(model_before, model_after, valid)
     changed_count = cv2.countNonZero(changed)
     if changed_count == 0:
         return _unscored_throw("noNewDart", "noImageChange")
-    if changed_count > 0.15 * overlap:
+    if changed_count > 0.15 * np.count_nonzero(valid):
         return _unscored_throw("uncertain", "largeImageChange")
 
-    changed_at_model_size = cv2.resize(changed, (TARGET_SIZE, TARGET_SIZE), interpolation=cv2.INTER_AREA)
     peak, reason = find_new_tip(
-        predict_heatmap(normalized_before),
-        predict_heatmap(normalized_after),
-        _heatmap_coverage(common),
-        changed_at_model_size,
+        predict_heatmap(model_before), predict_heatmap(model_after), valid, changed,
     )
-    if peak is None:
+    shape_tip = estimate_tip_from_shape(changed, evidence, TARGET_SIZE * DOUBLE_OUTER_RADIUS_RATIO)
+    if shape_tip is not None and (peak is None or np.hypot(peak[0] - shape_tip[0], peak[1] - shape_tip[1]) > 10):
+        x, y = shape_tip
+        strength = None
+        source = "geometry"
+    elif peak is not None:
+        x, y, strength = peak
+        source = "model"
+    else:
         return _unscored_throw("uncertain", reason or "tipNotLocalized")
 
-    x, y, strength = peak
     board_point = _heatmap_to_board(np.array([[[x, y]]], dtype=np.float64), size)
     board_x, board_y = board_point[0, 0]
     image_x, image_y = cv2.perspectiveTransform(board_point, np.linalg.inv(after_to_board))[0, 0]
@@ -143,4 +161,5 @@ def score_throw(before: np.ndarray, after: np.ndarray, calibration_points: list)
         "hit": {"x": float(board_x), "y": float(board_y)},
         "imageHit": {"x": float(image_x), "y": float(image_y)},
         "peakStrength": strength,
+        "tipSource": source,
     }

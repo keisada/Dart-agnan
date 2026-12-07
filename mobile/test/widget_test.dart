@@ -29,6 +29,7 @@ BoardPhoto _frame(int index) => BoardPhoto(
 
 Future<void> _tap(WidgetTester tester, Finder finder) async {
   await tester.ensureVisible(finder);
+  await tester.pump();
   await tester.tap(finder);
   await tester.pumpAndSettle();
 }
@@ -69,6 +70,12 @@ void main() {
           final parts = body.split('name="before"')[1].split('name="after"');
           expect(parts[0], contains(latin1.decode(photos[before].bytes)));
           expect(parts[1], contains(latin1.decode(photos[after].bytes)));
+          if (before == 0) {
+            expect(body, isNot(contains('name="reference"')));
+          } else {
+            final reference = body.split('name="reference"')[1];
+            expect(reference, contains(latin1.decode(photos[0].bytes)));
+          }
           requests++;
           if (requests == 2) {
             return http.Response.bytes(
@@ -91,6 +98,7 @@ void main() {
               'sector': points == 60 ? 20 : points,
               'multiplier': points == 60 ? 3 : (points == 0 ? 0 : 1),
               'score': points,
+              'tipSource': requests == 1 ? 'geometry' : 'model',
             }),
             200,
           );
@@ -143,6 +151,12 @@ void main() {
 
       await _tap(tester, find.text('Zrób zdjęcie po rzucie'));
       expect(find.text('Wynik z analizy: 60 pkt'), findsOneWidget);
+      expect(
+        find.text(
+          'Grot oszacowano z kształtu lotki. Sprawdź zaznaczony punkt.',
+        ),
+        findsOneWidget,
+      );
       expect(find.text('501 pkt'), findsNWidgets(2));
       await _tap(tester, find.text('Ponów zdjęcie po rzucie'));
       expect(find.text('Nie udało się wyrównać zdjęć'), findsOneWidget);
