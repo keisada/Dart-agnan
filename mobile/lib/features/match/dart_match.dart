@@ -20,14 +20,13 @@ enum TurnOutcome { continuing, nextPlayer, bust, won }
 
 class DartMatch {
   DartMatch(int startingScore, {required this.doubleOut})
-    : _remaining = [startingScore, startingScore],
-      _turnStart = startingScore;
+    : _remaining = [startingScore, startingScore];
 
   final bool doubleOut;
   final List<int> _remaining;
-  int _turnStart;
   int _player = 0;
   int _dartsThrown = 0;
+  int _turnPoints = 0;
   int? _winner;
 
   int get player => _player;
@@ -46,20 +45,21 @@ class DartMatch {
       );
     }
 
-    final remaining = _remaining[_player] - dart.points;
+    final remaining = _remaining[_player] - _turnPoints - dart.points;
     if (remaining < 0 ||
         (doubleOut && (remaining == 1 || (remaining == 0 && !dart.isDouble)))) {
-      _remaining[_player] = _turnStart;
       _advance();
       return TurnOutcome.bust;
     }
-    _remaining[_player] = remaining;
     if (remaining == 0) {
+      _remaining[_player] = 0;
       _winner = _player;
       return TurnOutcome.won;
     }
+    _turnPoints += dart.points;
     _dartsThrown++;
     if (_dartsThrown == 3) {
+      _remaining[_player] = remaining;
       _advance();
       return TurnOutcome.nextPlayer;
     }
@@ -69,6 +69,6 @@ class DartMatch {
   void _advance() {
     _player = 1 - _player;
     _dartsThrown = 0;
-    _turnStart = _remaining[_player];
+    _turnPoints = 0;
   }
 }

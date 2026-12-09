@@ -45,3 +45,30 @@ class DartGeometryTest(TestCase):
 
         self.assertIsNone(reason)
         self.assertEqual(peak[:2], (259, 250))
+
+    def test_stronger_old_and_unrelated_peaks_do_not_hide_a_weak_new_tip(self):
+        before = np.zeros((512, 512), dtype=np.float32)
+        before[250, 250] = 0.95
+        after = before.copy()
+        after[300, 300] = 0.98
+        after[250, 275] = 0.20
+        changed = np.zeros_like(before, dtype=np.uint8)
+        changed[247:254, 250:290] = 255
+
+        peak, reason = find_new_tip(before, after, np.ones_like(before, dtype=bool), changed)
+
+        self.assertIsNone(reason)
+        self.assertEqual(peak[:2], (275, 250))
+
+    def test_two_comparable_weak_peaks_leave_the_throw_uncertain(self):
+        before = np.zeros((512, 512), dtype=np.float32)
+        after = before.copy()
+        after[250, 250] = 0.22
+        after[250, 275] = 0.19
+        changed = np.zeros_like(before, dtype=np.uint8)
+        changed[247:254, 250:290] = 255
+
+        peak, reason = find_new_tip(before, after, np.ones_like(before, dtype=bool), changed)
+
+        self.assertIsNone(peak)
+        self.assertEqual(reason, "multipleCandidateTips")

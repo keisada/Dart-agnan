@@ -7,12 +7,14 @@ class BoardPhoto {
     required this.width,
     required this.height,
     required this.subtype,
+    this.cameraFrame,
   });
 
   final Uint8List bytes;
   final int width;
   final int height;
   final String subtype;
+  final String? cameraFrame;
 
   ui.Size get size => ui.Size(width.toDouble(), height.toDouble());
 

@@ -6,13 +6,15 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from app.services.vision.config import VISION
+
 
 MODEL_PATH = Path(__file__).resolve().parents[3] / "dart_unet_model.keras"
-TARGET_SIZE = 512
+TARGET_SIZE = VISION.model_size
 MAX_DARTS = 3
 MIN_CANDIDATE_PEAK = 0.02
 # The training Dice metric binarizes predictions at 0.30. This is a heuristic.
-MIN_RELIABLE_PEAK = 0.30
+MIN_RELIABLE_PEAK = VISION.strong_peak
 
 _model = None
 _model_lock = Lock()
@@ -35,19 +37,24 @@ class DartTipPrediction:
 def find_local_peaks(
     heatmap, min_val=MIN_CANDIDATE_PEAK, min_dist=15, max_darts=MAX_DARTS, *, candidate_mask=None
 ):
-    h_max = float(np.max(heatmap))
-    if h_max < min_val:
+    if float(np.max(heatmap)) < min_val:
         return []
 
     kernel = np.ones((7, 7), dtype=np.uint8)
     dilated = cv2.dilate(heatmap.astype(np.float32), kernel)
-    threshold = max(min_val, h_max * 0.25)
-    maxima = (heatmap == dilated) & (heatmap >= threshold)
+    maxima = (heatmap == dilated) & (heatmap >= min_val)
     if candidate_mask is not None:
         maxima &= candidate_mask
     peak_ys, peak_xs = np.where(maxima)
+    strengths = heatmap[peak_ys, peak_xs]
+    if strengths.size == 0:
+        return []
+
+    threshold = float(strengths.max()) * 0.25
     candidates = [
-        (int(x), int(y), float(heatmap[y, x])) for x, y in zip(peak_xs, peak_ys)
+        (int(x), int(y), float(strength))
+        for x, y, strength in zip(peak_xs, peak_ys, strengths)
+        if strength >= threshold
     ]
     candidates.sort(key=lambda candidate: candidate[2], reverse=True)
 

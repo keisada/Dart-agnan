@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'dart_api.dart';
 import 'features/calibration_screen.dart';
-import 'features/camera/presentation/camera_screen.dart';
+import 'features/camera/presentation/live_board_camera.dart';
 import 'features/match/match_screen.dart';
 
 void main() {
@@ -11,10 +11,10 @@ void main() {
 }
 
 class MyApp extends StatefulWidget {
-  const MyApp({super.key, this.api, this.capturePhoto = captureBoardPhoto});
+  const MyApp({super.key, this.api, this.cameraBuilder});
 
   final DartApi? api;
-  final CaptureBoardPhoto capturePhoto;
+  final BoardCameraBuilder? cameraBuilder;
 
   @override
   State<MyApp> createState() => _MyAppState();
@@ -22,10 +22,12 @@ class MyApp extends StatefulWidget {
 
 class _MyAppState extends State<MyApp> {
   late final DartApi _api = widget.api ?? DartApi();
+  final _camera = BoardCameraSession();
 
   @override
   void dispose() {
     if (widget.api == null) _api.close();
+    _camera.dispose();
     super.dispose();
   }
 
@@ -38,16 +40,19 @@ class _MyAppState extends State<MyApp> {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.green),
         useMaterial3: true,
       ),
-      home: _HomeScreen(api: _api, capturePhoto: widget.capturePhoto),
+      home: _HomeScreen(
+        api: _api,
+        cameraBuilder: widget.cameraBuilder ?? _camera.buildPreview,
+      ),
     );
   }
 }
 
 class _HomeScreen extends StatelessWidget {
-  const _HomeScreen({required this.api, required this.capturePhoto});
+  const _HomeScreen({required this.api, required this.cameraBuilder});
 
   final DartApi api;
-  final CaptureBoardPhoto capturePhoto;
+  final BoardCameraBuilder cameraBuilder;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -58,7 +63,7 @@ class _HomeScreen extends StatelessWidget {
           context,
           MaterialPageRoute(
             builder: (_) =>
-                _GameSetupScreen(api: api, capturePhoto: capturePhoto),
+                _GameSetupScreen(api: api, cameraBuilder: cameraBuilder),
           ),
         ),
         icon: const Icon(Icons.play_arrow),
@@ -69,10 +74,10 @@ class _HomeScreen extends StatelessWidget {
 }
 
 class _GameSetupScreen extends StatefulWidget {
-  const _GameSetupScreen({required this.api, required this.capturePhoto});
+  const _GameSetupScreen({required this.api, required this.cameraBuilder});
 
   final DartApi api;
-  final CaptureBoardPhoto capturePhoto;
+  final BoardCameraBuilder cameraBuilder;
 
   @override
   State<_GameSetupScreen> createState() => _GameSetupScreenState();
@@ -86,12 +91,12 @@ class _GameSetupScreenState extends State<_GameSetupScreen> {
   Future<void> _start() async {
     if (_starting) return;
     setState(() => _starting = true);
-    final calibration = await Navigator.push<BoardCalibration>(
+    final calibration = await Navigator.push<LiveCalibration>(
       context,
       MaterialPageRoute(
         builder: (_) => CalibrationScreen(
           api: widget.api,
-          capturePhoto: widget.capturePhoto,
+          cameraBuilder: widget.cameraBuilder,
         ),
       ),
     );
@@ -105,7 +110,7 @@ class _GameSetupScreenState extends State<_GameSetupScreen> {
       MaterialPageRoute(
         builder: (_) => MatchScreen(
           api: widget.api,
-          capturePhoto: widget.capturePhoto,
+          cameraBuilder: widget.cameraBuilder,
           calibration: calibration,
           startingScore: _startingScore,
           doubleOut: _doubleOut,

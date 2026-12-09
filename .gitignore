@@ -45,6 +45,7 @@ dataset/
 *preview_heatmap_check*.jpg
 preview_sample.jpg
 debug_output.txt
+vision-debug/
 
 # System
 .DS_Store

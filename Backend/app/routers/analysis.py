@@ -1,7 +1,9 @@
 
 import json
 import logging
+import os
 from pathlib import Path
+from functools import partial
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -12,8 +14,10 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.services.analysis_service import analyze_board, score_throw
+from app.services.vision.config import VISION
 from app.services.vision.dart_detector import ImageAlignmentError
 from app.services.vision.dart_tip_model import DartTipModelError
+from app.services.vision.perspective import calibration_matrix
 
 
 router = APIRouter(
@@ -25,11 +29,9 @@ logger = logging.getLogger(__name__)
 MAX_SIZE = 15 * 1024 * 1024
 ALLOWED = {"image/jpeg", "image/png"}
 
-CALIBRATION_DIR = (
-    Path(__file__).resolve().parents[2]
-    / "data"
-    / "calibrations"
-)
+CALIBRATION_DIR = Path(os.getenv(
+    "DART_CALIBRATION_DIR", Path(__file__).resolve().parents[2] / "data" / "calibrations",
+))
 
 
 class CalibrationPoint(BaseModel):
@@ -48,6 +50,7 @@ class CalibrationRequest(BaseModel):
             "w kolejności 20, 6, 3, 11."
         )
     )
+    cameraFrame: str | None = Field(default=None, max_length=400)
 
 
 class ThrowScoreResponse(BaseModel):
@@ -64,6 +67,10 @@ class ThrowScoreResponse(BaseModel):
     imageHit: CalibrationPoint | None
     peakStrength: float | None
     tipSource: Literal["model", "geometry"] | None = None
+    confidence: float | None = None
+    candidates: list[dict] = Field(default_factory=list)
+    framesAnalyzed: int = 1
+    confirmedFrames: int = 0
 
 
 @router.post("/calibrate")
@@ -73,39 +80,10 @@ async def calibrate_board(data: CalibrationRequest):
         dtype=np.float32
     )
 
-    if not np.isfinite(points).all():
-        raise HTTPException(
-            status_code=400,
-            detail="Nieprawidłowe współrzędne"
-        )
-
-    if (
-        np.any(points[:, 0] < 0)
-        or np.any(points[:, 0] >= data.imageWidth)
-        or np.any(points[:, 1] < 0)
-        or np.any(points[:, 1] >= data.imageHeight)
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Punkty znajdują się poza zdjęciem"
-        )
-
-    contour = points.reshape(4, 1, 2)
-
-    if not cv2.isContourConvex(contour):
-        raise HTTPException(
-            status_code=400,
-            detail="Punkty nie tworzą wypukłego czworokąta"
-        )
-
-    if (
-        cv2.contourArea(contour)
-        < data.imageWidth * data.imageHeight * 0.001
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Punkty są zbyt blisko siebie"
-        )
+    try:
+        matrix = calibration_matrix(points, data.imageWidth, data.imageHeight)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
     calibration_id = uuid4().hex
 
@@ -113,7 +91,10 @@ async def calibrate_board(data: CalibrationRequest):
         "calibrationId": calibration_id,
         "imageWidth": data.imageWidth,
         "imageHeight": data.imageHeight,
-        "points": points.tolist()
+        "points": points.tolist(),
+        "boardSize": VISION.board_size,
+        "toBoard": matrix.tolist(),
+        "cameraFrame": data.cameraFrame,
     }
 
     CALIBRATION_DIR.mkdir(
@@ -180,7 +161,7 @@ async def _read_image(file: UploadFile) -> np.ndarray:
     return image
 
 
-def _load_calibration(calibration_id: str) -> tuple[str, list, tuple[int, int]]:
+def _load_calibration(calibration_id: str):
     try:
         calibration_id = UUID(calibration_id).hex
     except ValueError:
@@ -205,6 +186,13 @@ def _load_calibration(calibration_id: str) -> tuple[str, list, tuple[int, int]]:
         points = calibration["points"]
         calibration_width = calibration["imageWidth"]
         calibration_height = calibration["imageHeight"]
+        stored = calibration.get("toBoard")
+        if stored is not None and calibration.get("boardSize") == VISION.board_size:
+            matrix = np.asarray(stored, dtype=np.float64)
+            if matrix.shape != (3, 3) or not np.isfinite(matrix).all() or np.linalg.matrix_rank(matrix) != 3:
+                raise ValueError("Nieprawidłowa homografia")
+        else:
+            matrix = calibration_matrix(points, calibration_width, calibration_height)
 
     except (OSError, ValueError, KeyError, TypeError):
         raise HTTPException(
@@ -212,7 +200,7 @@ def _load_calibration(calibration_id: str) -> tuple[str, list, tuple[int, int]]:
             detail="Nie udało się odczytać kalibracji"
         )
 
-    return calibration_id, points, (calibration_width, calibration_height)
+    return calibration_id, points, (calibration_width, calibration_height), matrix, calibration.get("cameraFrame")
 
 
 def _validate_resolution(image: np.ndarray, calibration_size: tuple[int, int]) -> None:
@@ -253,9 +241,9 @@ async def analyze_image(
     `uncertain` pole `detectionReason` opisuje przyczynę, a `totalScore` ma wartość `null`.
     """
     image = await _read_image(file)
-    calibration_id, points, size = _load_calibration(calibrationId)
+    calibration_id, points, size, matrix, _ = _load_calibration(calibrationId)
     _validate_resolution(image, size)
-    result = await _run_analysis(analyze_board, image, points)
+    result = await _run_analysis(partial(analyze_board, matrix=matrix), image, points)
     height, width = image.shape[:2]
 
     return {
@@ -276,6 +264,8 @@ async def score_single_throw(
     after: UploadFile = File(..., description="Zdjęcie tarczy po jednym rzucie, w tej samej rozdzielczości"),
     calibrationId: str = Form(...),
     reference: UploadFile | None = File(None, description="Oryginalne zdjęcie użyte do kalibracji, jeśli `before` to późniejszy kadr"),
+    additionalFrames: list[UploadFile] = File(default_factory=list, description="Wcześniejsze klatki tego samego ustabilizowanego rzutu"),
+    cameraFrame: str | None = Form(None, max_length=400),
 ):
     """Policz punkty tylko dla nowej lotki.
 
@@ -284,14 +274,24 @@ async def score_single_throw(
     Wykryte trafienie poza punktowanym obszarem ma `detected: true` i `score: 0`.
     `tipSource: geometry` oznacza oszacowanie na podstawie kształtu zmiany.
     """
+    if len(additionalFrames) >= VISION.max_batch_frames:
+        raise HTTPException(status_code=400, detail="Za dużo klatek rzutu")
     before_image = await _read_image(before)
     after_image = await _read_image(after)
-    calibration_id, points, size = _load_calibration(calibrationId)
+    calibration_id, points, size, matrix, source = _load_calibration(calibrationId)
+    if source is not None and source != cameraFrame:
+        raise HTTPException(status_code=409, detail="Zmieniono konfigurację kamery. Wykonaj ponowną kalibrację.")
     _validate_resolution(before_image, size)
     _validate_resolution(after_image, size)
     reference_image = None if reference is None else await _read_image(reference)
     if reference_image is not None:
         _validate_resolution(reference_image, size)
-    result = await _run_analysis(score_throw, before_image, after_image, points, reference_image)
+    supporting = []
+    for uploaded in additionalFrames:
+        frame = await _read_image(uploaded)
+        _validate_resolution(frame, size)
+        supporting.append(frame)
+    operation = partial(score_throw, matrix=matrix, additional_frames=supporting, camera_metadata=cameraFrame)
+    result = await _run_analysis(operation, before_image, after_image, points, reference_image)
 
     return {"success": True, "calibrationId": calibration_id, **result}

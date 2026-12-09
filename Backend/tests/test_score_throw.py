@@ -7,6 +7,7 @@ import numpy as np
 
 from app.services.analysis_service import score_throw
 from app.services.vision.dart_detector import estimate_alignment
+from app.services.vision.dart_geometry import DartShape
 from app.services.vision.dart_tip_model import TARGET_SIZE
 
 
@@ -63,11 +64,11 @@ class ScoreThrowTest(TestCase):
     @patch("app.services.analysis_service.estimate_alignment")
     def test_reference_corrects_a_shifted_baseline_on_later_throws(self, align, predict):
         reference = np.full((768, 1024, 3), 90, dtype=np.uint8)
-        shift = np.float64([[1, 0, 40], [0, 1, 30], [0, 0, 1]])
+        shift = np.float64([[1, 0, 30], [0, 1, 20], [0, 0, 1]])
         before = cv2.warpPerspective(reference, shift, (1024, 768))
         after = before.copy()
-        cv2.line(after, (540, 200), (610, 220), (250, 250, 250), 8)
-        align.side_effect = [(shift, 100, 95), (np.eye(3), 100, 95)]
+        cv2.line(after, (530, 190), (600, 210), (250, 250, 250), 8)
+        align.side_effect = [(shift, 100, 95), (shift, 100, 95)]
         empty = np.zeros((TARGET_SIZE, TARGET_SIZE), dtype=np.float32)
         hit = empty.copy()
         hit[125, 256] = 0.9
@@ -76,8 +77,50 @@ class ScoreThrowTest(TestCase):
         result = score_throw(before, after, self.points, reference)
 
         self.assertEqual(result["field"], "T20")
-        self.assertAlmostEqual(result["imageHit"]["x"], 540.45, places=2)
-        self.assertAlmostEqual(result["imageHit"]["y"], 199.73, places=2)
+        self.assertAlmostEqual(result["imageHit"]["x"], 530.45, places=2)
+        self.assertAlmostEqual(result["imageHit"]["y"], 189.73, places=2)
+
+    @patch("app.services.analysis_service.predict_heatmap")
+    @patch("app.services.analysis_service.estimate_alignment")
+    def test_slight_movement_of_a_previously_visible_dart_is_not_a_new_throw(self, align, predict):
+        reference = np.full((768, 1024, 3), 90, dtype=np.uint8)
+        before = reference.copy()
+        after = reference.copy()
+        cv2.line(before, (480, 250), (680, 250), (240, 240, 240), 7)
+        cv2.line(after, (480, 253), (680, 253), (240, 240, 240), 7)
+        align.return_value = (np.eye(3), 100, 95)
+
+        result = score_throw(before, after, self.points, reference)
+
+        self.assertEqual(result["detectionStatus"], "noNewDart")
+        self.assertIsNone(result["score"])
+        predict.assert_not_called()
+
+    @patch("app.services.analysis_service.describe_dart_shape")
+    @patch("app.services.analysis_service.board_changes")
+    @patch("app.services.analysis_service.predict_heatmap")
+    @patch("app.services.analysis_service.estimate_alignment")
+    def test_s4_cannot_be_overridden_by_a_geometry_guess_outside_the_difference(self, align, predict, changes, shape):
+        before = np.zeros((768, 1024, 3), dtype=np.uint8)
+        after = before.copy()
+        after[5, 5] = 100
+        align.return_value = (np.eye(3), 100, 95)
+        mask = np.zeros((TARGET_SIZE, TARGET_SIZE), dtype=np.uint8)
+        mask[158:166, 380:400] = 255
+        changes.return_value = (mask, mask.copy())
+        empty = np.zeros_like(mask, dtype=np.float32)
+        hit = empty.copy()
+        hit[159, 389] = 0.9
+        predict.side_effect = [empty, hit, empty, hit]
+
+        shape.return_value = DartShape(np.float32([[100, 256], [150, 256]]), (100, 256), (150, 256), 1.0)
+        result = score_throw(before, after, self.points)
+        self.assertEqual((result["field"], result["score"]), ("S4", 4))
+        self.assertEqual(result["candidates"][-1]["rejected"], "existingContour")
+
+        shape.return_value = DartShape(np.float32([[390, 160], [440, 167]]), (390, 160), (440, 167), 1.0)
+        result = score_throw(before, after, self.points)
+        self.assertEqual((result["field"], result["score"], result["tipSource"]), ("S4", 4, "model"))
 
     def test_sift_recovers_full_resolution_coordinates_on_sample_photo(self):
         sample = Path(__file__).resolve().parents[1] / "data" / "dartboard.jpg"
