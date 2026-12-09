@@ -34,6 +34,8 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
   bool _foreground = true;
   bool _disposed = false;
   int _generation = 0;
+  int _sampleNumber = 0;
+  int _throttledSamples = 0;
 
   Widget buildPreview(ValueChanged<BoardFrame> onFrame) =>
       LiveBoardCamera(session: this, onFrame: onFrame);
@@ -41,11 +43,19 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
   void _subscribe(ValueChanged<BoardFrame> listener) {
     _idle?.cancel();
     _listeners.add(listener);
+    DetectionConfig.log(
+      'camera',
+      'Podłączono odbiorcę, razem ${_listeners.length}.',
+    );
     unawaited(_open());
   }
 
   void _unsubscribe(ValueChanged<BoardFrame> listener) {
     _listeners.remove(listener);
+    DetectionConfig.log(
+      'camera',
+      'Odłączono odbiorcę, razem ${_listeners.length}.',
+    );
     if (_listeners.isEmpty && !_disposed) {
       // Navigation between calibration and match briefly replaces the preview widget.
       _idle = Timer(const Duration(milliseconds: 600), _release);
@@ -108,8 +118,16 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
       if (!_required || generation != _generation) return;
       _camera = camera;
       _controller = candidate;
+      DetectionConfig.log(
+        'camera',
+        'Strumień dostępny, generation=$generation.',
+      );
       unawaited(_keepScreenOn(true));
-    } catch (error) {
+    } catch (error, stack) {
+      DetectionConfig.log(
+        'camera',
+        'Błąd uruchamiania strumienia: $error\n$stack',
+      );
       if (_required) _error = 'Nie udało się uruchomić kamery: $error';
     } finally {
       if (!identical(_controller, candidate)) await candidate?.dispose();
@@ -131,22 +149,58 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
     double zoom,
     int generation,
   ) {
-    if (!_required || generation != _generation || _controller == null) return;
-    if (_clock.elapsedMilliseconds < DetectionConfig.samplingIntervalMs) return;
+    if (!_required || generation != _generation || _controller == null) {
+      DetectionConfig.log(
+        'sample',
+        'Pominięto callback: required=$_required, generation=$generation/$_generation, controller=${_controller != null}.',
+      );
+      return;
+    }
+    if (_clock.elapsedMilliseconds < DetectionConfig.samplingIntervalMs) {
+      _throttledSamples++;
+      return;
+    }
     _clock.reset();
     final geometry = FrameGeometry(image.width, image.height, rotation);
     final source =
         'lens=$lens;raw=${image.width}x${image.height};rotation=$rotation;'
         'format=${image.format.group.name};crop=full;zoom=$zoom';
-    final signature = _signature(image);
-    final frame = BoardFrame(
-      signature,
-      () => _encode(image, geometry, source),
-      isStable: _stability.sample(signature),
-      cameraFrame: source,
-    );
-    for (final listener in List.of(_listeners)) {
-      listener(frame);
+    final number = ++_sampleNumber;
+    final skipped = _throttledSamples;
+    _throttledSamples = 0;
+    try {
+      final signature = _signature(image);
+      final stable = _stability.sample(signature);
+      final frame = BoardFrame(
+        signature,
+        () => _encode(image, geometry, source),
+        isStable: stable,
+        cameraFrame: source,
+        sampleNumber: number,
+        stableSampleCount: _stability.matchingSamples,
+      );
+      final drift = _stability.lastDrift;
+      DetectionConfig.log(
+        'sample',
+        'Klatka $number ${geometry.width}×${geometry.height}, stable=$stable, '
+            'seria=${_stability.matchingSamples}, drift=${drift == null ? 'pierwsza' : DetectionConfig.percent(drift)}, '
+            'odbiorcy=${_listeners.length}, pominięte przez limit próbkowania=$skipped.',
+      );
+      for (final listener in List.of(_listeners)) {
+        try {
+          listener(frame);
+        } catch (error, stack) {
+          DetectionConfig.log(
+            'sample',
+            'Błąd odbiorcy klatki $number: $error\n$stack',
+          );
+        }
+      }
+    } catch (error, stack) {
+      DetectionConfig.log(
+        'sample',
+        'Błąd odczytu klatki $number ($source): $error\n$stack',
+      );
     }
     if (!_rendering) unawaited(_render(image, geometry, generation));
   }
@@ -179,9 +233,15 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
         WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
       }
       notifyListeners();
-    } on FormatException catch (error) {
+    } catch (error, stack) {
+      DetectionConfig.log(
+        'preview',
+        'Błąd przetwarzania podglądu: $error\n$stack',
+      );
       if (!_disposed && generation == _generation) {
-        _error = error.message;
+        _error = error is FormatException
+            ? error.message
+            : 'Błąd przetwarzania klatki kamery.';
         notifyListeners();
       }
     } finally {

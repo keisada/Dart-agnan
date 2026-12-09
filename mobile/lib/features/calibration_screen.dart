@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../dart_api.dart';
 import 'camera/board_frame.dart';
 import 'camera/board_photo.dart';
+import 'camera/frame_geometry.dart';
 import 'camera/presentation/board_photo_view.dart';
 import 'camera/presentation/live_board_camera.dart';
 
@@ -39,7 +40,11 @@ class _CalibrationScreenState extends State<CalibrationScreen> {
   String? _error;
 
   void _onFrame(BoardFrame frame) {
-    if (_latest == null || _latest?.cameraFrame != frame.cameraFrame) {
+    if (_latest == null ||
+        cameraGeometryDifferences(
+          _latest?.cameraFrame,
+          frame.cameraFrame,
+        ).isNotEmpty) {
       setState(() => _latest = frame);
     } else {
       _latest = frame;
@@ -90,7 +95,10 @@ class _CalibrationScreenState extends State<CalibrationScreen> {
     if (_busy ||
         photo == null ||
         reference == null ||
-        reference.cameraFrame != _latest?.cameraFrame ||
+        cameraGeometryDifferences(
+          reference.cameraFrame,
+          _latest?.cameraFrame,
+        ).isNotEmpty ||
         _points.length != _labels.length) {
       return;
     }
@@ -114,9 +122,10 @@ class _CalibrationScreenState extends State<CalibrationScreen> {
   Widget build(BuildContext context) {
     final photo = _photo;
     final active = _active;
-    final changedSession =
-        _reference?.cameraFrame != null &&
-        _reference?.cameraFrame != _latest?.cameraFrame;
+    final changedSession = cameraGeometryDifferences(
+      _reference?.cameraFrame,
+      _latest?.cameraFrame,
+    ).isNotEmpty;
     final instruction = photo == null
         ? 'Ustaw nieruchomo telefon i umieść pustą tarczę w kadrze.'
         : active == null

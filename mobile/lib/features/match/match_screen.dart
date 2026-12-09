@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -13,7 +12,15 @@ import '../camera/presentation/board_photo_view.dart';
 import '../camera/presentation/live_board_camera.dart';
 import 'dart_match.dart';
 
-enum _ScanKind { changed, periodic, requested, clearing }
+enum _ScanKind {
+  changed,
+  periodic,
+  requested,
+  clearing,
+  diagnostic;
+
+  bool get readOnly => this == diagnostic;
+}
 
 enum _DetectionStage {
   waitingForDart,
@@ -24,11 +31,7 @@ enum _DetectionStage {
   waitingForDartRemoval,
 }
 
-typedef _BoardScan = ({
-  BoardFrame frame,
-  List<BoardFrame> supporting,
-  _ScanKind kind,
-});
+typedef _BoardScan = ({BoardFrame frame, _ScanKind kind});
 typedef _ProposedHit = ({
   ThrowAnalysis analysis,
   BoardPhoto photo,
@@ -62,10 +65,6 @@ class _MatchScreenState extends State<MatchScreen> {
   );
   late LiveCalibration _calibration = widget.calibration;
   late BoardFrame _baseline = _calibration.emptyBoard;
-  late BoardSignature _lastQueued = _baseline.signature;
-  final _queue = Queue<_BoardScan>();
-  final _scoredHits = <Offset>[];
-  final _stableFrames = <BoardFrame>[];
   late final Timer _periodicScan;
   BoardFrame? _latest;
   BoardFrame? _lastSubmitted;
@@ -75,7 +74,6 @@ class _MatchScreenState extends State<MatchScreen> {
   bool _scoring = false;
   bool _editing = false;
   bool _calibrating = false;
-  bool _needsCalibration = false;
   _DetectionStage _stage = _DetectionStage.waitingForDart;
   int _ambiguousScans = 0;
   _BoardScan? _unresolvedScan;
@@ -112,170 +110,159 @@ class _MatchScreenState extends State<MatchScreen> {
         frame.signature.changeFrom(dismissed) < DetectionConfig.newChange;
   }
 
+  void _trace(String step, String message) {
+    DetectionConfig.log(
+      step,
+      '$message stage=${_stage.name}, scoring=$_scoring.',
+    );
+  }
+
+  String? _blockedScan() {
+    if (!mounted) return 'ekran został zamknięty';
+    if (_scoring) return 'analiza już trwa';
+    if (_editing) return 'trwa ręczna korekta';
+    if (_calibrating) return 'trwa kalibracja';
+    if (_review != null) return 'trafienie czeka na decyzję';
+    if (_match.winner != null) return 'mecz został zakończony';
+    return null;
+  }
+
   void _onFrame(BoardFrame frame) {
-    if (_calibrating || _match.winner != null || _needsCalibration) return;
-    final source = _calibration.emptyBoard.cameraFrame;
-    if (source != null && frame.cameraFrame != source) {
-      _requireCalibration();
-      return;
-    }
-    final firstFrame = _latest == null;
-    _latest = frame;
-    if (firstFrame) setState(() {});
-    if (!frame.isStable) {
-      _stableFrames.clear();
-      _setStage(_DetectionStage.motionDetected);
-      return;
-    }
-    if (_stableFrames.isNotEmpty &&
-        frame.signature.changeFrom(_stableFrames.first.signature) >=
-            DetectionConfig.stableDrift) {
-      _stableFrames.clear();
-    }
-    if (_stableFrames.length == DetectionConfig.stableSamples) {
-      _stableFrames.removeAt(0);
-    }
-    _stableFrames.add(frame);
-    if (_stableFrames.length < DetectionConfig.stableSamples) {
-      if (_stage == _DetectionStage.motionDetected) {
-        _setStage(_DetectionStage.waitingForStability);
-      }
-      return;
-    }
-    if (_stage == _DetectionStage.waitingForStability ||
-        _stage == _DetectionStage.motionDetected) {
-      _setStage(_DetectionStage.waitingForDart);
-    }
-    if (_waitingForClear ||
-        _queue.length >= 6 ||
-        _matchesDismissed(frame) ||
-        _looksClearedMidTurn(frame) ||
-        frame.signature.changeFrom(_lastQueued) < DetectionConfig.newChange ||
-        frame.signature.changeFrom(_baseline.signature) >
-            DetectionConfig.largeChange) {
-      return;
+    if (_calibrating || _match.winner != null) return;
+    if (_latest == null) {
+      setState(() => _latest = frame);
+    } else {
+      _latest = frame;
     }
 
-    _lastQueued = frame.signature;
-    _enqueue(frame, _ScanKind.changed);
+    final change = frame.signature.changeFrom(_baseline.signature);
+    _trace(
+      'onFrame',
+      'Klatka ${frame.logId}, stable=${frame.isStable}, zmiana=${DetectionConfig.percent(change)}.',
+    );
+    final blocked = _blockedScan();
+    if (blocked != null || _waitingForClear) {
+      _trace(
+        'onFrame',
+        'Pominięto: ${blocked ?? 'oczekiwanie na opróżnienie tarczy'}.',
+      );
+      return;
+    }
+    if (!frame.isStable) {
+      _setStage(
+        frame.stableSampleCount == 1
+            ? _DetectionStage.motionDetected
+            : _DetectionStage.waitingForStability,
+      );
+      return;
+    }
+    if (_stage == _DetectionStage.motionDetected ||
+        _stage == _DetectionStage.waitingForStability) {
+      _setStage(_DetectionStage.waitingForDart);
+    }
+
+    final submitted = _lastSubmitted;
+    if (change < DetectionConfig.newChange ||
+        change > DetectionConfig.largeChange ||
+        _matchesDismissed(frame) ||
+        _looksClearedMidTurn(frame) ||
+        (submitted != null &&
+            frame.signature.changeFrom(submitted.signature) <
+                DetectionConfig.newChange)) {
+      return;
+    }
+    unawaited(_analyze(frame, _ScanKind.changed));
   }
 
   void _checkLatest({bool requested = false}) {
     final frame = _latest;
-    if (frame == null ||
-        _stableFrames.length < DetectionConfig.stableSamples ||
-        _needsCalibration ||
-        _scoring ||
-        _editing ||
-        _calibrating ||
-        _review != null ||
-        _queue.isNotEmpty ||
-        _match.winner != null ||
-        (!_waitingForClear && _looksClearedMidTurn(frame)) ||
-        (!requested &&
-            (identical(frame, _lastSubmitted) || _matchesDismissed(frame)))) {
+    final blocked = _blockedScan();
+    if (frame == null || blocked != null) {
+      _trace(
+        'checkLatest',
+        'Pominięto: ${blocked ?? 'kamera nie przekazała klatki'}.',
+      );
+      return;
+    }
+    if (!requested &&
+        (!frame.isStable ||
+            identical(frame, _lastSubmitted) ||
+            _matchesDismissed(frame) ||
+            (!_waitingForClear && _looksClearedMidTurn(frame)))) {
       return;
     }
 
     final kind = requested ? _ScanKind.requested : _ScanKind.periodic;
-    _enqueue(frame, _waitingForClear ? _ScanKind.clearing : kind);
+    unawaited(_analyze(frame, _waitingForClear ? _ScanKind.clearing : kind));
   }
 
-  void _enqueue(BoardFrame frame, _ScanKind kind) {
-    _lastSubmitted = frame;
-    final earlier = _stableFrames.take(_stableFrames.length - 1).toList();
-    _queue.addLast((frame: frame, supporting: earlier, kind: kind));
-    unawaited(_scoreQueue());
+  void _diagnoseCurrentFrame() {
+    final frame = _latest;
+    final blocked = _blockedScan();
+    if (frame == null || blocked != null) {
+      final reason = blocked ?? 'kamera nie przekazała klatki';
+      _trace('diagnostic', 'Nie wysłano próby: $reason.');
+      if (mounted) setState(() => _error = 'Diagnostyka · $reason.');
+      return;
+    }
+    unawaited(_analyze(frame, _ScanKind.diagnostic));
   }
 
   void _setStage(_DetectionStage stage) {
     if (!_waitingForClear && !_scoring && _stage != stage) {
+      _trace('state', '${_stage.name} → ${stage.name}');
       setState(() => _stage = stage);
     }
   }
 
-  void _requireCalibration() {
-    setState(() {
-      _needsCalibration = true;
-      _queue.clear();
-      _stableFrames.clear();
-      _review = null;
-      _proposal = null;
-      _error = 'Zmieniono położenie lub konfigurację kamery. Wykonaj ponowną kalibrację.';
-    });
-  }
-
-  Future<void> _scoreQueue() async {
-    if (_scoring ||
-        _editing ||
-        _calibrating ||
-        _review != null ||
-        _queue.isEmpty ||
-        _match.winner != null) {
+  Future<void> _analyze(BoardFrame frame, _ScanKind kind) async {
+    final blocked = _blockedScan();
+    if (blocked != null) {
+      _trace('score', 'Nie rozpoczęto: $blocked.');
       return;
     }
 
+    final scan = (frame: frame, kind: kind);
+    if (!kind.readOnly) _lastSubmitted = frame;
     setState(() {
       _scoring = true;
       if (!_waitingForClear) _stage = _DetectionStage.detectingDart;
       _error = null;
     });
     try {
-      while (_queue.isNotEmpty && _review == null) {
-        final scan = _queue.removeFirst();
-        final (frame: frame, supporting: supporting, kind: kind) = scan;
-        final unresolved = _unresolvedScan;
-        if (unresolved != null &&
-            kind == _ScanKind.changed &&
-            frame.signature.changeFrom(unresolved.frame.signature) >=
-                DetectionConfig.stableDrift) {
-          _queue.addFirst(scan);
-          _hold(
-            unresolved,
-            'Przed kolejnym rzutem rozstrzygnij poprzednie trafienie.',
-          );
-          break;
-        }
-        if (kind == _ScanKind.changed &&
-            (_matchesDismissed(frame) ||
-                frame.signature.changeFrom(_baseline.signature) <
-                    DetectionConfig.newChange)) {
-          continue;
-        }
+      final reference = _calibration.reference;
+      final before =
+          kind == _ScanKind.clearing ||
+              identical(_baseline, _calibration.emptyBoard)
+          ? reference.photo
+          : await _baseline.photo();
+      final after = await frame.photo();
+      if (!mounted) return;
 
-        try {
-          final reference = _calibration.reference;
-          final before =
-              kind == _ScanKind.clearing ||
-                  identical(_baseline, _calibration.emptyBoard)
-              ? reference.photo
-              : await _baseline.photo();
-          final after = await frame.photo();
-          final earlier = await Future.wait(
-            supporting.map((frame) => frame.photo()),
-          );
-          if (!mounted || _needsCalibration) return;
-          final result = await widget.api.score(
-            calibration: reference,
-            before: before,
-            after: after,
-            additionalFrames: earlier,
-          );
-          if (!mounted || _needsCalibration) return;
-
-          _applyResult(scan, result, after);
-        } on DartApiException catch (error) {
-          if (!mounted) return;
-          if (error.statusCode == 409) {
-            _requireCalibration();
-          } else {
-            _scanFailed(scan, error.message);
-          }
-        } on FormatException catch (error) {
-          if (!mounted) return;
-          _scanFailed(scan, error.message);
-        }
-      }
+      _trace(
+        'score',
+        'Wysyłam jedną parę before/after, klatka ${frame.logId}, tryb ${kind.name}.',
+      );
+      final result = await widget.api.score(
+        calibration: reference,
+        before: before,
+        after: after,
+      );
+      if (!mounted) return;
+      _trace(
+        'score',
+        'Klatka ${frame.logId}: ${result.status}, powód=${result.reason}, pole=${result.field}.',
+      );
+      _applyResult(scan, result, after);
+    } catch (error, stack) {
+      _trace('score', 'Wyjątek dla klatki ${frame.logId}: $error\n$stack');
+      if (!mounted) return;
+      final message = switch (error) {
+        DartApiException(:final message) ||
+        FormatException(:final message) => message,
+        _ => 'Błąd przetwarzania klatki kamery.',
+      };
+      setState(() => _error = message);
     } finally {
       if (mounted) {
         setState(() {
@@ -289,8 +276,9 @@ class _MatchScreenState extends State<MatchScreen> {
   }
 
   void _applyResult(_BoardScan scan, ThrowAnalysis result, BoardPhoto photo) {
-    if (result.reason == 'cameraMoved') {
-      _requireCalibration();
+    if (scan.kind.readOnly) {
+      final detail = result.field ?? result.reason ?? result.status;
+      setState(() => _feedback = 'Diagnostyka · odpowiedź serwera: $detail');
       return;
     }
     if (scan.kind == _ScanKind.clearing) {
@@ -308,36 +296,17 @@ class _MatchScreenState extends State<MatchScreen> {
     if (points != null &&
         DartThrow.isValidScore(points) &&
         (!result.isDouble || DartThrow.canBeDouble(points))) {
-      final hit = result.boardHit;
-      if (hit != null &&
-          _scoredHits.any(
-            (scored) =>
-                (scored - hit).distance <=
-                DetectionConfig.normalizedRepeatRadius,
-          )) {
-        setState(
-          () => _feedback = 'Grot pokrywa się z wcześniej zaliczoną lotką.',
-        );
-        return;
-      }
-
       final dart = DartThrow(points, isDouble: result.isDouble);
-      final newStableChange =
-          scan.frame.isStable &&
-          scan.frame.signature.changeFrom(_baseline.signature) >=
-              DetectionConfig.newChange;
       if (result.tipSource != 'model' ||
-          hit == null ||
-          result.confirmedFrames < DetectionConfig.minConfirmedFrames ||
-          (result.confidence ?? 0) < DetectionConfig.minAutomaticConfidence ||
-          (_match.dartsThrown > 0 && !newStableChange)) {
+          result.boardHit == null ||
+          (result.confidence ?? 0) < DetectionConfig.minAutomaticConfidence) {
         _hold(
           scan,
           'Sprawdź wykryte pole ${result.field ?? 'na tarczy'}.',
           proposal: (analysis: result, photo: photo, dart: dart),
         );
       } else {
-        _record(dart, scan.frame, hit: hit, field: result.field);
+        _record(dart, scan.frame, field: result.field);
       }
       return;
     }
@@ -365,7 +334,7 @@ class _MatchScreenState extends State<MatchScreen> {
         _hold(scan, _reviewMessage(result.reason));
       } else {
         setState(
-          () => _feedback = 'Sprawdzam położenie grotu na kolejnych klatkach.',
+          () => _feedback = 'Niepewne położenie grotu. Możesz ponowić analizę lub wpisać wynik ręcznie.',
         );
       }
     }
@@ -380,18 +349,11 @@ class _MatchScreenState extends State<MatchScreen> {
       'Nie udało się wyrównać obrazu. Ustaw telefon nieruchomo.',
     'awaitingStableTip' =>
       'Nie udało się potwierdzić grotu. Ponów analizę lub wpisz wynik ręcznie.',
+    'cameraMoved' => 'Sprawdź położenie tarczy i ponów analizę.',
     'tipDisagreement' =>
       'Model i analiza obrazu wskazały różne pola. Sprawdź lotkę.',
     _ => 'Położenie grotu jest niepewne.',
   };
-
-  void _scanFailed(_BoardScan scan, String error) {
-    if (scan.kind == _ScanKind.periodic || scan.kind == _ScanKind.clearing) {
-      setState(() => _error = error);
-    } else {
-      _hold(scan, error);
-    }
-  }
 
   void _hold(_BoardScan scan, String error, {_ProposedHit? proposal}) {
     setState(() {
@@ -418,24 +380,14 @@ class _MatchScreenState extends State<MatchScreen> {
       _proposal = null;
       _error = null;
     });
-    if (retry && _queue.isEmpty) {
-      _checkLatest(requested: true);
-    } else {
-      unawaited(_scoreQueue());
-    }
+    if (retry) _checkLatest(requested: true);
   }
 
   void _acceptProposal() {
     final proposal = _proposal;
     final scan = _review;
     if (_scoring || proposal == null || scan == null) return;
-    _record(
-      proposal.dart,
-      scan.frame,
-      hit: proposal.analysis.boardHit,
-      field: proposal.analysis.field,
-    );
-    unawaited(_scoreQueue());
+    _record(proposal.dart, scan.frame, field: proposal.analysis.field);
   }
 
   Future<void> _editScore() async {
@@ -448,11 +400,10 @@ class _MatchScreenState extends State<MatchScreen> {
     );
     if (!mounted) return;
     setState(() => _editing = false);
-    if (dart != null) _record(dart, frame, hit: _proposal?.analysis.boardHit);
-    unawaited(_scoreQueue());
+    if (dart != null) _record(dart, frame);
   }
 
-  void _record(DartThrow dart, BoardFrame frame, {Offset? hit, String? field}) {
+  void _record(DartThrow dart, BoardFrame frame, {String? field}) {
     setState(() {
       final player = _match.player;
       final previous = _match.remainingFor(player);
@@ -464,7 +415,6 @@ class _MatchScreenState extends State<MatchScreen> {
       _review = null;
       _proposal = null;
       _error = null;
-      if (hit != null) _scoredHits.add(hit);
       _feedback = field == null
           ? 'Lotka doliczona do kolejki.'
           : 'Zaliczono $field · ${dart.points} pkt.';
@@ -473,7 +423,6 @@ class _MatchScreenState extends State<MatchScreen> {
         return;
       }
 
-      _queue.clear();
       final scored = previous - _match.remainingFor(player);
       _lastTurn = switch (outcome) {
         TurnOutcome.bust => 'Gracz ${player + 1} ma bust. Wynik bez zmian.',
@@ -488,9 +437,7 @@ class _MatchScreenState extends State<MatchScreen> {
 
   void _startNextTurn(BoardFrame frame) {
     _baseline = frame;
-    _lastQueued = frame.signature;
     _dismissed = null;
-    _scoredHits.clear();
     _stage = _DetectionStage.waitingForDart;
     _feedback = null;
   }
@@ -515,19 +462,15 @@ class _MatchScreenState extends State<MatchScreen> {
       if (calibration != null) {
         _calibration = calibration;
         _latest = null;
-        _needsCalibration = false;
         _unresolvedScan = null;
         _ambiguousScans = 0;
-        _stableFrames.clear();
         _lastSubmitted = null;
-        _queue.clear();
         _review = null;
         _proposal = null;
         _error = null;
         _startNextTurn(calibration.emptyBoard);
       }
     });
-    unawaited(_scoreQueue());
   }
 
   @override
@@ -632,6 +575,18 @@ class _MatchScreenState extends State<MatchScreen> {
                   const Text(
                     'Wyjmij lotki. Kamera wznowi liczenie po opróżnieniu tarczy.',
                   ),
+                if (_waitingForClear)
+                  TextButton(
+                    onPressed: _scoring || _latest == null
+                        ? null
+                        : () => _checkLatest(requested: true),
+                    child: const Text('Sprawdź pustą tarczę'),
+                  ),
+                if (DetectionConfig.diagnostics)
+                  TextButton(
+                    onPressed: _diagnoseCurrentFrame,
+                    child: const Text('Diagnostyka · wyślij klatkę'),
+                  ),
                 if (_error case final String error)
                   Text(
                     error,
@@ -678,9 +633,7 @@ class _MatchScreenState extends State<MatchScreen> {
                               _scoring ||
                                   _editing ||
                                   _calibrating ||
-                                  _needsCalibration ||
-                                  _stableFrames.length <
-                                      DetectionConfig.stableSamples
+                                  _latest == null
                               ? null
                               : () => _checkLatest(requested: true),
                           child: const Text('Sprawdź tarczę'),

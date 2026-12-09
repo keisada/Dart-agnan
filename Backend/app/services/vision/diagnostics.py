@@ -45,6 +45,13 @@ class VisionTrace:
         except (OSError, cv2.error):
             logger.exception("Nie udało się zapisać obrazu diagnostycznego %s", name)
 
+    def upload(self, name, contents, content_type):
+        extension = "jpg" if content_type == "image/jpeg" else "png"
+        try:
+            (self.path / f"{name}.{extension}").write_bytes(contents)
+        except OSError:
+            logger.exception("Nie udało się zapisać oryginalnej klatki %s", name)
+
     def metadata(self, name, **details):
         try:
             (self.path / f"{name}.json").write_text(

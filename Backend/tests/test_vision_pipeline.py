@@ -57,13 +57,11 @@ class VisionPipelineTest(TestCase):
         accepted = next(item for item in ranked if item.rejected is None)
         self.assertGreater(accepted.point[0], 410)
 
-    @patch("app.services.analysis_service.estimate_alignment")
     @patch("app.services.analysis_service.predict_heatmap")
-    def test_hand_sized_occlusion_does_not_run_the_model(self, predict, align):
+    def test_hand_sized_occlusion_does_not_run_the_model(self, predict):
         before = np.full((1000, 1000, 3), 80, dtype=np.uint8)
         after = before.copy()
         after[250:750, 250:750] = (120, 150, 210)
-        align.return_value = (np.eye(3), 100, 95)
         result = score_throw(before, after, self.points)
         self.assertEqual(result["detectionReason"], "largeImageChange")
         predict.assert_not_called()
@@ -91,19 +89,15 @@ class VisionPipelineTest(TestCase):
         blocked = _unscored_throw("uncertain", "largeImageChange")
         self.assertEqual(_confirm_frames([frame, frame, blocked])["detectionReason"], "largeImageChange")
 
-    @patch("app.services.analysis_service.estimate_alignment")
-    def test_large_camera_shift_requires_recalibration(self, align):
+    @patch("app.services.vision.dart_detector.estimate_alignment", side_effect=AssertionError("SIFT"))
+    def test_lighting_change_does_not_trigger_extra_registration(self, align):
         baseline = np.full((1000, 1000, 3), 80, dtype=np.uint8)
-        shifted = baseline.copy()
-        shifted[0, 0] = 0
-        align.return_value = (np.float64([[1, 0, 85], [0, 1, 0], [0, 0, 1]]), 120, 110)
-        result = score_throw(baseline, shifted, self.points)
-        self.assertEqual(result["detectionReason"], "cameraMoved")
+        result = score_throw(baseline, baseline + 30, self.points)
+        self.assertEqual(result["detectionStatus"], "noNewDart")
+        align.assert_not_called()
 
-    @patch("app.services.analysis_service.estimate_alignment")
     @patch("app.services.analysis_service.predict_heatmap")
-    def test_new_darts_next_to_existing_darts_then_removal_and_exposure(self, predict, align):
-        align.return_value = (np.eye(3), 100, 95)
+    def test_new_darts_next_to_existing_darts_then_removal_and_exposure(self, predict):
         reference = np.full((1000, 1000, 3), 65, dtype=np.uint8)
         baseline = reference
         old = np.zeros((512, 512), dtype=np.float32)
@@ -113,10 +107,10 @@ class VisionPipelineTest(TestCase):
             cv2.line(image, tuple(tip), end, (235, 235, 235), 5)
             new = old.copy()
             new[y, x] = .86
-            predict.side_effect = [old, new, new, new]
-            result = score_throw(baseline, image, self.points, reference, additional_frames=[image.copy(), image.copy()])
+            predict.side_effect = [old, new]
+            result = score_throw(baseline, image, self.points, reference)
             self.assertTrue(result["detected"], result)
-            self.assertEqual(result["confirmedFrames"], 3)
+            self.assertEqual(result["confirmedFrames"], 1)
             baseline, old = image, new
         predict.reset_mock()
         cleared = reference + 20

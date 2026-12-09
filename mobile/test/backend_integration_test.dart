@@ -30,7 +30,6 @@ void main() {
           calibration: calibration,
           before: before,
           after: before,
-          additionalFrames: [before, before],
         );
         expect(unchanged.status, 'noNewDart');
         expect(unchanged.score, isNull);
@@ -61,13 +60,12 @@ void main() {
           calibration: calibration,
           before: before,
           after: after,
-          additionalFrames: [after, after],
         );
         expect(changed.status, anyOf('detected', 'uncertain'));
         if (changed.status == 'detected') {
           expect(changed.score, isA<int>());
           expect(changed.imageHit, isNotNull);
-          expect(changed.confirmedFrames, greaterThanOrEqualTo(2));
+          expect(changed.confirmedFrames, 1);
         }
       }, _LiveHttpOverrides());
     },

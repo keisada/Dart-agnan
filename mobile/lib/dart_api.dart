@@ -6,6 +6,8 @@ import 'dart:ui';
 import 'package:http/http.dart' as http;
 
 import 'features/camera/board_photo.dart';
+import 'features/camera/detection_config.dart';
+import 'features/camera/frame_geometry.dart';
 
 class DartApiException implements Exception {
   const DartApiException(this.message, {this.statusCode});
@@ -123,7 +125,7 @@ class DartApi {
   DartApi({
     this.baseUrl = const String.fromEnvironment(
       'API_BASE_URL',
-      defaultValue: 'http://10.0.2.2:8000',
+      defaultValue: 'http://192.168.0.101:8000',
     ),
     http.Client? client,
     this.timeout = const Duration(seconds: 60),
@@ -140,7 +142,7 @@ class DartApi {
         base.host.isEmpty ||
         base.hasQuery ||
         base.hasFragment) {
-      throw const DartApiException('Ustaw prawidłowy adres API_BASE_URL.');
+      throw DartApiException('Nieprawidłowy adres API: "$baseUrl"');
     }
     final path = base.path.replaceFirst(RegExp(r'/+$'), '');
     return base.replace(path: '$path/api/$endpoint');
@@ -179,20 +181,36 @@ class DartApi {
     required BoardCalibration calibration,
     required BoardPhoto before,
     required BoardPhoto after,
-    List<BoardPhoto> additionalFrames = const [],
   }) async {
-    final inputs = [before, after, ...additionalFrames];
-    if (inputs.any((photo) => photo.size != calibration.photo.size)) {
-      throw const DartApiException(
-        'Rozdzielczość zdjęć różni się od kalibracji. Ponów zdjęcie lub kalibrację.',
+    final inputs = {'before': before, 'after': after};
+    final expected = calibration.photo;
+    DetectionConfig.log(
+      'api.score',
+      'Kalibracja ${expected.width}×${expected.height}, before ${before.width}×${before.height}, '
+          'after ${after.width}×${after.height}.',
+    );
+    for (final entry in inputs.entries) {
+      final photo = entry.value;
+      if (photo.size != expected.size) {
+        final difference =
+            'oczekiwano ${expected.width}×${expected.height}, otrzymano ${photo.width}×${photo.height}';
+        DetectionConfig.log('api.score', '${entry.key}: $difference.');
+        throw DartApiException(
+          'Rozdzielczość zdjęć różni się od kalibracji ($difference).',
+        );
+      }
+      final differences = cameraGeometryDifferences(
+        expected.cameraFrame,
+        photo.cameraFrame,
       );
-    }
-    final source = calibration.photo.cameraFrame;
-    if (source != null && inputs.any((photo) => photo.cameraFrame != source)) {
-      throw const DartApiException(
-        'Zmieniono konfigurację kamery. Wykonaj ponowną kalibrację.',
-        statusCode: 409,
-      );
+      if (differences.isNotEmpty) {
+        final detail = differences.join('; ');
+        DetectionConfig.log('api.score', '${entry.key}: $detail.');
+        throw DartApiException(
+          'Klatka ma inną geometrię kamery ($detail).',
+          statusCode: 409,
+        );
+      }
     }
     final result = await _send((abort) {
       final request = http.AbortableMultipartRequest(
@@ -200,15 +218,20 @@ class DartApi {
         _endpoint('score'),
         abortTrigger: abort,
       )..fields['calibrationId'] = calibration.id;
-      if (source != null) request.fields['cameraFrame'] = source;
+      if (after.cameraFrame case final String source) {
+        request.fields['cameraFrame'] = source;
+      }
       for (final (name, photo) in [
         ('before', before),
         ('after', after),
-        for (final frame in additionalFrames) ('additionalFrames', frame),
         if (!identical(before, calibration.photo))
           ('reference', calibration.photo),
       ]) {
         if (photo.bytes.length > 15 * 1024 * 1024) {
+          DetectionConfig.log(
+            'api.score',
+            'Bez POST: pole $name przekracza limit 15 MB.',
+          );
           throw const DartApiException('Rozmiar zdjęcia przekracza 15 MB.');
         }
         request.files.add(
@@ -220,6 +243,10 @@ class DartApi {
           ),
         );
       }
+      DetectionConfig.log(
+        'api.score',
+        'Multipart gotowy, pola plików: ${request.files.map((file) => file.field).join(', ')}.',
+      );
       return request;
     });
     return ThrowAnalysis.fromJson(result, calibration.id);
@@ -230,10 +257,19 @@ class DartApi {
   ) async {
     final abort = Completer<void>();
     try {
+      final request = build(abort.future);
+      DetectionConfig.log(
+        'http',
+        'Wysyłam ${request.method} ${request.url.host}:${request.url.port}${request.url.path}.',
+      );
       final response = await _client
-          .send(build(abort.future))
+          .send(request)
           .then(http.Response.fromStream)
           .timeout(timeout);
+      DetectionConfig.log(
+        'http',
+        'Odpowiedź ${response.statusCode} dla ${request.method} ${request.url.path}.',
+      );
       Object? data;
       try {
         data = jsonDecode(utf8.decode(response.bodyBytes));
@@ -250,16 +286,19 @@ class DartApi {
       }
       if (data is Map<String, dynamic>) return data;
       throw const DartApiException('Serwer zwrócił nieprawidłową odpowiedź.');
-    } on TimeoutException {
+    } on TimeoutException catch (error, stack) {
+      DetectionConfig.log('http', 'Limit czasu: $error\n$stack');
       abort.complete();
       throw const DartApiException(
         'Serwer odpowiada zbyt długo. Spróbuj ponownie.',
       );
-    } on IOException {
+    } on IOException catch (error, stack) {
+      DetectionConfig.log('http', 'Błąd połączenia: $error\n$stack');
       throw const DartApiException(
         'Brak połączenia z serwerem. Sprawdź adres i sieć.',
       );
-    } on http.ClientException {
+    } on http.ClientException catch (error, stack) {
+      DetectionConfig.log('http', 'Błąd klienta: $error\n$stack');
       throw const DartApiException(
         'Nie udało się połączyć z serwerem. Sprawdź adres i sieć.',
       );

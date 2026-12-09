@@ -15,8 +15,8 @@ from starlette.concurrency import run_in_threadpool
 
 from app.services.analysis_service import analyze_board, score_throw
 from app.services.vision.config import VISION
-from app.services.vision.dart_detector import ImageAlignmentError
 from app.services.vision.dart_tip_model import DartTipModelError
+from app.services.vision.diagnostics import VisionTrace
 from app.services.vision.perspective import calibration_matrix
 
 
@@ -116,7 +116,7 @@ async def calibrate_board(data: CalibrationRequest):
     }
 
 
-async def _read_image(file: UploadFile) -> np.ndarray:
+async def _read_image(file: UploadFile, trace=None, label=None) -> np.ndarray:
     try:
         if file.content_type not in ALLOWED:
             raise HTTPException(
@@ -138,6 +138,9 @@ async def _read_image(file: UploadFile) -> np.ndarray:
             status_code=413,
             detail="Rozmiar zdjęcia przekracza 15 MB"
         )
+
+    if trace is not None and label is not None:
+        await run_in_threadpool(trace.upload, label, contents, file.content_type)
 
     image_array = np.frombuffer(
         contents,
@@ -203,13 +206,45 @@ def _load_calibration(calibration_id: str):
     return calibration_id, points, (calibration_width, calibration_height), matrix, calibration.get("cameraFrame")
 
 
-def _validate_resolution(image: np.ndarray, calibration_size: tuple[int, int]) -> None:
+def _validate_resolution(image: np.ndarray, calibration_size: tuple[int, int], label="frame") -> None:
     height, width = image.shape[:2]
     if (width, height) != calibration_size:
+        logger.warning("Rozdzielczość %s: oczekiwano %s, otrzymano %s", label, calibration_size, (width, height))
         raise HTTPException(
             status_code=400,
             detail="Rozdzielczość zdjęcia nie zgadza się z kalibracją"
         )
+
+
+def _camera_geometry(source):
+    geometry = {}
+    for token in (source or "").split(";"):
+        key, _, value = token.partition("=")
+        key, value = key.strip(), value.strip()
+        if not value or key not in {"lens", "raw", "rotation", "crop", "zoom"}:
+            continue
+        try:
+            if key == "rotation":
+                value = int(value) % 360
+            elif key == "zoom":
+                value = float(value)
+            elif key in {"raw", "crop"}:
+                value = "".join(value.lower().split())
+        except ValueError:
+            pass
+        geometry[key] = value
+    return geometry
+
+
+def _validate_camera(expected, received):
+    first, second = _camera_geometry(expected), _camera_geometry(received)
+    # Older clients may omit metadata. The uploaded pixel dimensions are checked separately.
+    differences = [f"{key}: oczekiwano {value}, otrzymano {second[key]}"
+                   for key, value in first.items() if key in second and second[key] != value]
+    if differences:
+        detail = "; ".join(differences)
+        logger.warning("Geometria kamery: %s", detail)
+        raise HTTPException(status_code=409, detail=f"Klatka ma inną geometrię kamery ({detail}).")
 
 
 def _native_json_values(value):
@@ -234,8 +269,6 @@ async def _run_analysis(operation, *args) -> dict:
     except DartTipModelError as error:
         logger.exception("Błąd modelu grotów lotek")
         raise HTTPException(status_code=503, detail=str(error)) from error
-    except ImageAlignmentError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
     except (ValueError, cv2.error) as error:
         raise HTTPException(
             status_code=400,
@@ -280,7 +313,7 @@ async def score_single_throw(
     after: UploadFile = File(..., description="Zdjęcie tarczy po jednym rzucie, w tej samej rozdzielczości"),
     calibrationId: str = Form(...),
     reference: UploadFile | None = File(None, description="Oryginalne zdjęcie użyte do kalibracji, jeśli `before` to późniejszy kadr"),
-    additionalFrames: list[UploadFile] = File(default_factory=list, description="Wcześniejsze klatki tego samego ustabilizowanego rzutu"),
+    additionalFrames: list[UploadFile] = File(default_factory=list, description="Pole starszych klientów. Punktowana jest para before/after."),
     cameraFrame: str | None = Form(None, max_length=400),
 ):
     """Policz punkty tylko dla nowej lotki.
@@ -292,22 +325,24 @@ async def score_single_throw(
     """
     if len(additionalFrames) >= VISION.max_batch_frames:
         raise HTTPException(status_code=400, detail="Za dużo klatek rzutu")
-    before_image = await _read_image(before)
-    after_image = await _read_image(after)
-    calibration_id, points, size, matrix, source = _load_calibration(calibrationId)
-    if source is not None and source != cameraFrame:
-        raise HTTPException(status_code=409, detail="Zmieniono konfigurację kamery. Wykonaj ponowną kalibrację.")
-    _validate_resolution(before_image, size)
-    _validate_resolution(after_image, size)
-    reference_image = None if reference is None else await _read_image(reference)
-    if reference_image is not None:
-        _validate_resolution(reference_image, size)
-    supporting = []
-    for uploaded in additionalFrames:
-        frame = await _read_image(uploaded)
-        _validate_resolution(frame, size)
-        supporting.append(frame)
-    operation = partial(score_throw, matrix=matrix, additional_frames=supporting, camera_metadata=cameraFrame)
-    result = await _run_analysis(operation, before_image, after_image, points, reference_image)
-
-    return {"success": True, "calibrationId": calibration_id, **result}
+    trace = VisionTrace.create()
+    try:
+        before_image = await _read_image(before, trace, "before_input")
+        after_image = await _read_image(after, trace, "after_input")
+        calibration_id, points, size, matrix, source = _load_calibration(calibrationId)
+        _validate_resolution(before_image, size, "before")
+        _validate_resolution(after_image, size, "after")
+        _validate_camera(source, cameraFrame)
+        reference_image = None if reference is None else await _read_image(reference, trace, "reference_input")
+        if reference_image is not None:
+            _validate_resolution(reference_image, size, "reference")
+        operation = partial(score_throw, matrix=matrix, camera_metadata=cameraFrame, trace=trace)
+        result = await _run_analysis(operation, before_image, after_image, points, reference_image)
+        response = {"success": True, "calibrationId": calibration_id, **result}
+        if trace is not None:
+            trace.metadata("response", httpStatus=200, **response)
+        return response
+    except HTTPException as error:
+        if trace is not None:
+            trace.metadata("response", httpStatus=error.status_code, detail=error.detail)
+        raise

@@ -135,7 +135,6 @@ def calibrate_rings(image):
     cx = width / 2
     cy = height / 2
 
-    # Wykrywanie pierścienia triple
     triple_inner, triple_outer = detect_ring(
         mask,
         cx,
@@ -144,7 +143,6 @@ def calibrate_rings(image):
         round(width * 0.33)
     )
 
-    # Wykrywanie pierścienia double
     double_inner, double_outer = detect_ring(
         mask,
         cx,
@@ -179,19 +177,15 @@ def score_hit(x, y, center, radii) -> HitScore:
 
     distance = math.hypot(dx, dy)
 
-    # Bull 50
     if distance <= radii["bull_inner"]:
         return HitScore("BULL", "BULL", 2, 50)
 
-    # Bull 25
     if distance <= radii["bull_outer"]:
         return HitScore("OUTER BULL", "BULL", 1, 25)
 
-    # Poza punktowanym obszarem
     if distance > radii["double_outer"]:
         return HitScore("MISS", 0, 0, 0)
 
-    # Kąt od góry, zgodnie z ruchem zegara
     angle = (
         math.degrees(math.atan2(dx, -dy)) + 360
     ) % 360
@@ -236,13 +230,11 @@ def main(image_path):
 
     height, width = image.shape[:2]
 
-    # Automatyczna kalibracja pierścieni
     radii = calibrate_rings(image)
 
     center = (width / 2, height / 2)
     folder = Path(image_path).parent
 
-    # Obraz z granicami pierścieni
     guides = image.copy()
 
     guide_colors = {
@@ -391,7 +383,6 @@ def main(image_path):
         2
     )
 
-    # Zapis końcowego zdjęcia
     scored_path = folder / "scored.jpg"
 
     if not cv2.imwrite(str(scored_path), output):

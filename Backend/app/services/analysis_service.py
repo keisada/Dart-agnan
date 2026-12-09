@@ -4,12 +4,11 @@ import numpy as np
 from app.services.vision.board_detector import detect_board
 from app.services.vision.config import VISION
 from app.services.vision.dart_candidates import rank_tips
-from app.services.vision.dart_detector import ImageAlignmentError, estimate_alignment
 from app.services.vision.dart_geometry import board_changes, describe_dart_shape
 from app.services.vision.dart_tip_model import TARGET_SIZE, interpret_heatmap, predict_heatmap
 from app.services.vision.diagnostics import VisionTrace
 from app.services.vision.perspective import DOUBLE_OUTER_RADIUS_RATIO, calibration_matrix, normalize_board, resize_points
-from app.services.vision.registration import CameraMovedError, align_to_calibration, board_mask, project, warp_board
+from app.services.vision.registration import align_to_calibration, board_mask, project, warp_board
 from app.services.vision.scoring import SECTORS, calculate_score, calibrate_rings, score_hit, standard_radii
 
 
@@ -137,8 +136,6 @@ def _confirm_frames(results):
     latest = results[-1]
     frame_count = len(results)
     candidates = latest["candidates"]
-    if any(item["detectionReason"] == "cameraMoved" for item in results):
-        return _unscored_throw("uncertain", "cameraMoved", candidates, frame_count)
     if all(item["detectionStatus"] == "noNewDart" for item in results):
         return _unscored_throw("noNewDart", "noImageChange", frames=frame_count)
     if latest["detectionReason"] in {"largeImageChange", "insufficientOverlap", "alignmentFailed"}:
@@ -269,6 +266,7 @@ def score_throw(
     additional_frames=(),
     debug_directory=None,
     camera_metadata=None,
+    trace=None,
 ) -> dict:
     frames = (*additional_frames, after)
     if len(frames) > VISION.max_batch_frames:
@@ -278,7 +276,7 @@ def score_throw(
     if reference is not None and reference.shape != before.shape:
         raise ValueError("Zdjęcie kalibracyjne musi mieć taką samą rozdzielczość")
 
-    trace = VisionTrace.create(debug_directory)
+    trace = trace or VisionTrace.create(debug_directory)
     calibration_image = before if reference is None else reference
     size = VISION.board_size
     if matrix is None:
@@ -293,13 +291,7 @@ def score_throw(
         trace.metadata("calibration", originalShape=calibration_image.shape, boardSize=size,
                        camera=camera_metadata, points=calibration_points, toBoard=matrix)
 
-    try:
-        baseline = align_to_calibration(calibration_image, before, calibration_points, canonical, region, estimate_alignment)
-    except CameraMovedError:
-        result = _unscored_throw("uncertain", "cameraMoved", frames=len(frames))
-        if trace is not None:
-            trace.metadata("result", reason="cameraMoved", result=result)
-        return result
+    baseline = canonical if np.array_equal(calibration_image, before) else align_to_calibration(before, canonical)
 
     if trace is not None:
         trace.image("before_board", baseline.image)
@@ -334,25 +326,14 @@ def score_throw(
         if np.array_equal(before, frame):
             result = _unscored_throw("noNewDart", "noImageChange")
         else:
-            try:
-                registered = align_to_calibration(
-                    calibration_image, frame, calibration_points, canonical, region, estimate_alignment,
-                )
-                latest_board = registered.image
-                if trace is not None:
-                    trace.image(f"{prefix}_board", registered.image)
-                    trace.metadata(f"{prefix}_transform", originalShape=frame.shape, toBoard=registered.to_board,
-                                   alignment=registered.alignment, motion=registered.corner_motion,
-                                   residual=registered.residual, toImage=np.linalg.inv(registered.to_board))
-                result = _score_frame(baseline, registered, before_heatmap, existing, region, trace, prefix)
-            except CameraMovedError:
-                result = _unscored_throw("uncertain", "cameraMoved")
-            except ImageAlignmentError:
-                if len(frames) == 1:
-                    if trace is not None:
-                        trace.metadata(f"{prefix}_result", reason="alignmentFailed")
-                    raise
-                result = _unscored_throw("uncertain", "alignmentFailed")
+            registered = align_to_calibration(frame, canonical)
+            latest_board = registered.image
+            if trace is not None:
+                trace.image(f"{prefix}_board", registered.image)
+                trace.metadata(f"{prefix}_transform", originalShape=frame.shape, toBoard=registered.to_board,
+                               alignment=registered.alignment, motion=registered.corner_motion,
+                               residual=registered.residual, toImage=np.linalg.inv(registered.to_board))
+            result = _score_frame(baseline, registered, before_heatmap, existing, region, trace, prefix)
         if trace is not None:
             trace.metadata(f"{prefix}_result", reason=result["detectionReason"], result=result)
         results.append(result)

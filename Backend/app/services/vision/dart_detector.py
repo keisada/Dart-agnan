@@ -46,7 +46,6 @@ def estimate_alignment(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarra
     matcher = cv2.BFMatcher(cv2.NORM_L2)
     pairs = matcher.knnMatch(des_before, des_after, k=2)
 
-    # Test Lowe'a: zostawiamy tylko wyraźnie lepsze dopasowania.
     good_matches = []
     for pair in pairs:
         if len(pair) == 2:

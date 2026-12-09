@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -57,10 +58,9 @@ class ScoreApiTest(TestCase):
         self.assertIsNone(result["hit"])
         self.assertIsNone(result["score"])
 
-    def test_shifted_sample_image_has_no_new_dart_after_alignment(self):
-        translation = np.float32([[1, 0, 11], [0, 1, -8]])
-        shifted = cv2.warpAffine(self.image, translation, self.size)
-        _, encoded = cv2.imencode(".png", shifted)
+    def test_lighting_change_does_not_require_recalibration(self):
+        exposed = cv2.add(self.image, (6, 6, 6, 0))
+        _, encoded = cv2.imencode(".png", exposed)
 
         response = self.score(after=("after.png", encoded.tobytes(), "image/png"))
 
@@ -161,13 +161,15 @@ class ScoreApiTest(TestCase):
         self.assertEqual(self.score(calibration_id="invalid").status_code, 400)
         self.assertEqual(self.score(calibration_id=uuid4().hex).status_code, 404)
 
-    def test_unalignable_image_returns_422(self):
+    def test_occluded_image_has_no_score_and_does_not_require_recalibration(self):
         _, encoded = cv2.imencode(".png", np.zeros_like(self.image))
         response = self.score(after=("unrelated.png", encoded.tobytes(), "image/png"))
 
-        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(response.json()["score"])
+        self.assertNotEqual(response.json()["detectionReason"], "cameraMoved")
 
-    def test_batch_uses_saved_homography_and_requires_matching_camera_metadata(self):
+    def test_game_scores_only_before_after_and_compares_actual_camera_geometry(self):
         source = "lens=back;raw=1920x1080;rotation=90;format=yuv420;crop=full;zoom=1"
         response = self.client.post("/api/calibrate", json={
             "imageWidth": self.size[0], "imageHeight": self.size[1],
@@ -175,13 +177,38 @@ class ScoreApiTest(TestCase):
         })
         self.assertEqual(response.status_code, 200, response.text)
         calibration_id = response.json()["calibrationId"]
-        self.assertEqual(self.score(calibration_id=calibration_id).status_code, 409)
+        self.assertEqual(self.score(calibration_id=calibration_id).status_code, 200)
 
         image = ("frame.jpg", self.photo, "image/jpeg")
-        files = [("before", image), ("after", image), ("additionalFrames", image), ("additionalFrames", image)]
+        extra = ("unused.jpg", b"should not be decoded", "image/jpeg")
+        files = [("before", image), ("after", image), ("additionalFrames", extra)]
         response = self.client.post("/api/score", files=files, data={
-            "calibrationId": calibration_id, "cameraFrame": source,
+            "calibrationId": calibration_id,
+            "cameraFrame": "zoom=1.0;crop=full;rotation=090;raw=1920x1080;lens=back;format=bgra8888",
         })
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["framesAnalyzed"], 3)
+        self.assertEqual(response.json()["framesAnalyzed"], 1)
         self.assertEqual(response.json()["detectionStatus"], "noNewDart")
+
+        for expected, received in [("rotation=90", "rotation=270"), ("lens=back", "lens=wide"), ("crop=full", "crop=center"), ("zoom=1", "zoom=2"), ("raw=1920x1080", "raw=1280x720")]:
+            with self.subTest(field=received):
+                response = self.client.post("/api/score", files=files, data={
+                    "calibrationId": calibration_id, "cameraFrame": source.replace(expected, received),
+                })
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertIn(received.split("=")[1], response.json()["detail"])
+
+    def test_score_trace_contains_uploaded_bytes_and_http_result(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict("os.environ", {"DART_DEBUG_DIR": str(directory)}))
+        _, encoded = cv2.imencode(".png", self.image)
+        after = encoded.tobytes()
+
+        response = self.score(after=("frame.png", after, "image/png"))
+
+        self.assertEqual(response.status_code, 200, response.text)
+        (trace,) = directory.iterdir()
+        self.assertEqual((trace / "before_input.jpg").read_bytes(), self.photo)
+        self.assertEqual((trace / "after_input.png").read_bytes(), after)
+        saved = json.loads((trace / "response.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"httpStatus": 200, **response.json()})
