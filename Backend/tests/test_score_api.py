@@ -67,7 +67,7 @@ class ScoreApiTest(TestCase):
         self.assertEqual(response.json()["detectionStatus"], "noNewDart", response.text)
 
     @patch("app.services.analysis_service.predict_heatmap")
-    def test_scored_throw_response_on_sample_with_controlled_peak(self, predict):
+    def test_scored_throw_response_on_sample_with_a_weak_new_peak(self, predict):
         _, matrix = normalize_board(self.image, self.points)
         point = np.float64([[[500.4765625, 244.6171875]]])
         x, y = cv2.perspectiveTransform(point, np.linalg.inv(matrix))[0, 0].round().astype(int)
@@ -76,7 +76,7 @@ class ScoreApiTest(TestCase):
         _, encoded = cv2.imencode(".png", marked)
         empty = np.zeros((TARGET_SIZE, TARGET_SIZE), dtype=np.float32)
         hit = empty.copy()
-        hit[125, 256] = 0.9
+        hit[125, 256] = 0.20
         predict.side_effect = [empty, hit]
 
         response = self.score(after=("after.png", encoded.tobytes(), "image/png"))
@@ -84,6 +84,8 @@ class ScoreApiTest(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         result = response.json()
         self.assertTrue(result["detected"], response.text)
+        self.assertEqual(result["tipSource"], "model")
+        self.assertAlmostEqual(result["peakStrength"], 0.20)
         self.assertEqual((result["sector"], result["multiplier"], result["score"]), (20, 3, 60))
         self.assertAlmostEqual(result["imageHit"]["x"], x, delta=1.5)
         self.assertAlmostEqual(result["imageHit"]["y"], y, delta=1.5)
@@ -111,3 +113,22 @@ class ScoreApiTest(TestCase):
         response = self.score(after=("unrelated.png", encoded.tobytes(), "image/png"))
 
         self.assertEqual(response.status_code, 422, response.text)
+
+    def test_batch_uses_saved_homography_and_requires_matching_camera_metadata(self):
+        source = "lens=back;raw=1920x1080;rotation=90;format=yuv420;crop=full;zoom=1"
+        response = self.client.post("/api/calibrate", json={
+            "imageWidth": self.size[0], "imageHeight": self.size[1],
+            "points": [{"x": x, "y": y} for x, y in self.points], "cameraFrame": source,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        calibration_id = response.json()["calibrationId"]
+        self.assertEqual(self.score(calibration_id=calibration_id).status_code, 409)
+
+        image = ("frame.jpg", self.photo, "image/jpeg")
+        files = [("before", image), ("after", image), ("additionalFrames", image), ("additionalFrames", image)]
+        response = self.client.post("/api/score", files=files, data={
+            "calibrationId": calibration_id, "cameraFrame": source,
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["framesAnalyzed"], 3)
+        self.assertEqual(response.json()["detectionStatus"], "noNewDart")

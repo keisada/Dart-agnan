@@ -4,12 +4,15 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app.services.vision.config import VISION
 from app.services.vision.dart_tip_model import (
     MIN_CANDIDATE_PEAK,
     MIN_RELIABLE_PEAK,
     DartPeak,
     find_local_peaks,
 )
+
+MIN_NEW_TIP_PEAK = VISION.min_peak
 
 
 class ImageAlignmentError(ValueError):
@@ -22,7 +25,7 @@ def estimate_alignment(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarra
         raise ValueError("Zdjęcia muszą mieć taką samą rozdzielczość")
 
     height, width = before.shape[:2]
-    scale = min(1.0, 1000 / max(width, height))
+    scale = min(1.0, VISION.sift_long_edge / max(width, height))
     scaled_width = max(1, round(width * scale))
     scaled_height = max(1, round(height * scale))
     if scale < 1:
@@ -33,7 +36,7 @@ def estimate_alignment(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarra
     gray_before = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY)
     gray_after = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY)
 
-    sift = cv2.SIFT_create(nfeatures=6000)
+    sift = cv2.SIFT_create(nfeatures=VISION.sift_features)
     kp_before, des_before = sift.detectAndCompute(gray_before, None)
     kp_after, des_after = sift.detectAndCompute(gray_after, None)
 
@@ -48,10 +51,10 @@ def estimate_alignment(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarra
     for pair in pairs:
         if len(pair) == 2:
             first, second = pair
-            if first.distance < 0.70 * second.distance:
+            if first.distance < VISION.sift_ratio * second.distance:
                 good_matches.append(first)
 
-    if len(good_matches) < 20:
+    if len(good_matches) < VISION.sift_min_matches:
         raise ImageAlignmentError("Za mało dopasowań do wyrównania zdjęć")
 
     source_points = np.float32([
@@ -63,15 +66,15 @@ def estimate_alignment(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarra
     ]).reshape(-1, 1, 2)
 
     matrix, inlier_mask = cv2.findHomography(
-        source_points, target_points, cv2.RANSAC, 4.0
+        source_points, target_points, cv2.RANSAC, VISION.sift_reprojection_px
     )
 
     inliers = int(inlier_mask.sum()) if inlier_mask is not None else 0
     if (
         matrix is None
         or not np.isfinite(matrix).all()
-        or inliers < 20
-        or inliers / len(good_matches) < 0.35
+        or inliers < VISION.sift_min_matches
+        or inliers / len(good_matches) < VISION.sift_min_inlier_ratio
         or np.linalg.matrix_rank(matrix) != 3
     ):
         raise ImageAlignmentError("Nie udało się wiarygodnie wyrównać zdjęć")
@@ -114,14 +117,19 @@ def find_new_tip(
     new_signal = before_support < np.minimum(MIN_RELIABLE_PEAK, after_heatmap * 0.5)
     candidates = find_local_peaks(
         np.where(valid, after_heatmap, 0.0),
+        min_val=MIN_NEW_TIP_PEAK,
         max_darts=2,
         candidate_mask=valid & nearby_change & new_signal,
     )
-    if not candidates or candidates[0][2] < MIN_RELIABLE_PEAK:
+    if not candidates:
         return None, "tipNotLocalized"
-    if len(candidates) > 1 and candidates[1][2] >= MIN_RELIABLE_PEAK:
+
+    strongest = candidates[0]
+    # Weak peaks need a clear lead over other eligible tips.
+    competing_strength = MIN_RELIABLE_PEAK if strongest[2] >= MIN_RELIABLE_PEAK else 0.8 * strongest[2]
+    if len(candidates) > 1 and candidates[1][2] >= competing_strength:
         return None, "multipleCandidateTips"
-    return candidates[0], None
+    return strongest, None
 
 
 def detect_dart(before_path: str, after_path: str):

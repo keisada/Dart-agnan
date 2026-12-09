@@ -33,6 +33,10 @@ class ThrowAnalysis {
     required this.sector,
     required this.multiplier,
     required this.imageHit,
+    this.boardHit,
+    this.peakStrength,
+    this.confidence,
+    this.confirmedFrames = 0,
     this.tipSource,
   });
 
@@ -43,6 +47,10 @@ class ThrowAnalysis {
   final String? sector;
   final int? multiplier;
   final Offset? imageHit;
+  final Offset? boardHit;
+  final double? peakStrength;
+  final double? confidence;
+  final int confirmedFrames;
   final String? tipSource;
 
   bool get isDouble => multiplier == 2;
@@ -64,13 +72,9 @@ class ThrowAnalysis {
       final multiplier = json['multiplier'];
       final field = json['field'];
       if (detected && score is int && score >= 0 && score <= 60) {
-        final imageHit = switch (json['imageHit']) {
-          {'x': final num x, 'y': final num y} => Offset(
-            x.toDouble(),
-            y.toDouble(),
-          ),
-          _ => null,
-        };
+        final peak = json['peakStrength'];
+        final confidence = json['confidence'];
+        final votes = json['confirmedFrames'];
         return ThrowAnalysis(
           status: status,
           reason: null,
@@ -78,8 +82,18 @@ class ThrowAnalysis {
           field: field is String ? field : null,
           sector: sector is int || sector == 'BULL' ? sector.toString() : null,
           multiplier: multiplier is int ? multiplier : null,
-          imageHit: imageHit,
-          tipSource: json['tipSource'] == 'geometry' ? 'geometry' : null,
+          imageHit: _readHit(json['imageHit']),
+          boardHit: _readHit(json['hit']),
+          peakStrength: peak is num && peak.isFinite ? peak.toDouble() : null,
+          confidence: confidence is num && confidence.isFinite
+              ? confidence.toDouble()
+              : null,
+          confirmedFrames: votes is int ? votes : 0,
+          tipSource: switch (json['tipSource']) {
+            'geometry' => 'geometry',
+            'model' => 'model',
+            _ => null,
+          },
         );
       }
       if ((status == 'noNewDart' || status == 'uncertain') && score == null) {
@@ -97,6 +111,12 @@ class ThrowAnalysis {
     }
     throw const DartApiException('Serwer zwrócił nieprawidłowy wynik rzutu.');
   }
+
+  static Offset? _readHit(Object? data) => switch (data) {
+    {'x': final num x, 'y': final num y} when x.isFinite && y.isFinite =>
+      Offset(x.toDouble(), y.toDouble()),
+    _ => null,
+  };
 }
 
 class DartApi {
@@ -140,6 +160,7 @@ class DartApi {
         ..body = jsonEncode({
           'imageWidth': photo.width,
           'imageHeight': photo.height,
+          if (photo.cameraFrame case final String source) 'cameraFrame': source,
           'points': [
             for (final point in points) {'x': point.dx, 'y': point.dy},
           ],
@@ -158,11 +179,19 @@ class DartApi {
     required BoardCalibration calibration,
     required BoardPhoto before,
     required BoardPhoto after,
+    List<BoardPhoto> additionalFrames = const [],
   }) async {
-    if (before.size != calibration.photo.size ||
-        after.size != calibration.photo.size) {
+    final inputs = [before, after, ...additionalFrames];
+    if (inputs.any((photo) => photo.size != calibration.photo.size)) {
       throw const DartApiException(
         'Rozdzielczość zdjęć różni się od kalibracji. Ponów zdjęcie lub kalibrację.',
+      );
+    }
+    final source = calibration.photo.cameraFrame;
+    if (source != null && inputs.any((photo) => photo.cameraFrame != source)) {
+      throw const DartApiException(
+        'Zmieniono konfigurację kamery. Wykonaj ponowną kalibrację.',
+        statusCode: 409,
       );
     }
     final result = await _send((abort) {
@@ -171,9 +200,11 @@ class DartApi {
         _endpoint('score'),
         abortTrigger: abort,
       )..fields['calibrationId'] = calibration.id;
+      if (source != null) request.fields['cameraFrame'] = source;
       for (final (name, photo) in [
         ('before', before),
         ('after', after),
+        for (final frame in additionalFrames) ('additionalFrames', frame),
         if (!identical(before, calibration.photo))
           ('reference', calibration.photo),
       ]) {

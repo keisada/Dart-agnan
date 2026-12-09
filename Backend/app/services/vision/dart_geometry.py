@@ -1,5 +1,9 @@
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
+
+from app.services.vision.config import VISION
 
 
 def board_changes(
@@ -15,11 +19,11 @@ def board_changes(
     evidence = np.clip(np.max(np.abs(delta), axis=2), 0, 255).astype(np.uint8)
     evidence[~valid] = 0
 
-    mask = cv2.inRange(evidence, 24, 255)
+    mask = cv2.inRange(evidence, VISION.difference_threshold, 255)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
     mask[~valid] = 0
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
-    significant = stats[:, cv2.CC_STAT_AREA] >= 12
+    significant = stats[:, cv2.CC_STAT_AREA] >= VISION.min_component_area
     significant[0] = False
     return significant[labels].astype(np.uint8) * 255, evidence
 
@@ -52,10 +56,15 @@ def _shaft_support(changed: np.ndarray, points: np.ndarray) -> np.ndarray | None
     return best_support
 
 
-def estimate_tip_from_shape(
-    changed: np.ndarray, evidence: np.ndarray, radius: float,
-) -> tuple[float, float] | None:
-    """Estimate the board end of a new, visibly elongated dart silhouette."""
+@dataclass(frozen=True)
+class DartShape:
+    endpoints: np.ndarray
+    tip: tuple[float, float] | None
+    flight: tuple[float, float] | None
+    continuity: float
+
+
+def describe_dart_shape(changed: np.ndarray, evidence: np.ndarray, radius: float) -> DartShape | None:
     ys, xs = np.nonzero(changed)
     points = np.column_stack((xs, ys)).astype(np.float32)
     shaft = _shaft_support(changed, points)
@@ -73,17 +82,17 @@ def estimate_tip_from_shape(
     if distances.min() > radius + 14:
         return None
 
-    if distances.max() > radius + 9 and np.ptp(distances) >= 28:
-        head = int(np.argmin(distances))
-    else:
-        # With both ends on the board, require the wider end expected of the flight.
-        offset = points - origin
-        along = offset @ axis
-        across = np.abs(offset @ normal)
-        widths = [np.percentile(across[(np.abs(along - end) < 18) & (across <= 19)], 90) for end in ends]
-        if max(widths) < 5 or max(widths) < 1.9 * max(1.0, min(widths)):
-            return None
-        head = int(np.argmin(widths))
+    projection = np.unique(np.rint((shaft - origin) @ axis))
+    continuity = min(1.0, len(projection) / max(1.0, np.ptp(projection) + 1))
+    # The wider end is the flight. Radial position of either end gives no direction.
+    offset = points - origin
+    along = offset @ axis
+    across = np.abs(offset @ normal)
+    end_samples = [across[(np.abs(along - end) < 18) & (across <= 19)] for end in ends]
+    widths = [float(np.percentile(samples, 90)) if samples.size else 0.0 for samples in end_samples]
+    if max(widths) < VISION.min_shape_width or max(widths) < VISION.flight_width_ratio * max(1.0, min(widths)):
+        return DartShape(endpoints, None, None, continuity)
+    head = int(np.argmin(widths))
 
     # Follow the shaft a few pixels into a lower-contrast tip, with bounded gaps.
     tip = endpoints[head]
@@ -98,4 +107,10 @@ def estimate_tip_from_shape(
             tip = sample
         if np.linalg.norm(sample - tip) > 4:
             break
-    return float(tip[0]), float(tip[1])
+    flight = endpoints[1 - head]
+    return DartShape(endpoints, (float(tip[0]), float(tip[1])), (float(flight[0]), float(flight[1])), continuity)
+
+
+def estimate_tip_from_shape(changed, evidence, radius):
+    shape = describe_dart_shape(changed, evidence, radius)
+    return shape.tip if shape is not None else None

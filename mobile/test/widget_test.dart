@@ -1,7 +1,10 @@
-import 'dart:collection';
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dart_agnan/dart_api.dart';
+import 'package:dart_agnan/features/calibration_screen.dart';
+import 'package:dart_agnan/features/camera/board_frame.dart';
 import 'package:dart_agnan/features/camera/board_photo.dart';
 import 'package:dart_agnan/features/camera/presentation/board_photo_view.dart';
 import 'package:dart_agnan/features/match/match_screen.dart';
@@ -11,20 +14,85 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
-const _frames = [
+const _images = [
   'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEElEQVR4nGP8z4AATEhsBgAZNQEDGy9LEgAAAABJRU5ErkJggg==',
   'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEklEQVR4nGNkaGCAAyYEk4EBAAxOAIQ6VnjJAAAAAElFTkSuQmCC',
   'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAFElEQVR4nGNkYPjPAANMcBYDAwMAFzcBA2gDZRsAAAAASUVORK5CYII=',
   'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEklEQVR4nGP8/58BDpgQTAYGADEdAgLG4pxbAAAAAElFTkSuQmCC',
-  'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAFElEQVR4nGP8//8/AwwwwVkMDAwASAYDAQpbw8oAAAAASUVORK5CYII=',
+  'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEklEQVR4nGP8//8/AwwwwVkMDAwASAYDAQpbw8oAAAAASUVORK5CYII=',
   'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAEklEQVR4nGP8v5QBDpgQTAYGACitAaiV8ys5AAAAAElFTkSuQmCC',
 ];
 
-BoardPhoto _frame(int index) => BoardPhoto(
-  bytes: base64Decode(_frames[index]),
+class FakeCamera {
+  FakeCamera(this.tester);
+
+  final WidgetTester tester;
+  Widget build(ValueChanged<BoardFrame> onFrame) => _FakePreview(onFrame);
+
+  void emit(BoardFrame frame) =>
+      tester.widget<_FakePreview>(find.byType(_FakePreview)).onFrame(frame);
+
+  void burst(int image, int darts) {
+    for (var index = 0; index < 3; index++) {
+      emit(_frame(image, darts));
+    }
+  }
+}
+
+class _FakePreview extends StatelessWidget {
+  const _FakePreview(this.onFrame);
+
+  final ValueChanged<BoardFrame> onFrame;
+
+  @override
+  Widget build(BuildContext context) =>
+      const SizedBox.expand(key: ValueKey('camera-preview'));
+}
+
+BoardPhoto _photo(int image) => BoardPhoto(
+  bytes: base64Decode(_images[image]),
   width: 400,
   height: 200,
   subtype: 'png',
+);
+
+BoardFrame _frame(int image, int darts, {bool isStable = true}) => BoardFrame(
+  BoardSignature(Uint8List(1000)..fillRange(0, darts * 10, 90)),
+  () async => _photo(image),
+  isStable: isStable,
+);
+
+http.Response _detected(
+  int points, {
+  Offset? boardHit,
+  bool geometry = false,
+}) => http.Response(
+  jsonEncode({
+    'success': true,
+    'calibrationId': 'cal',
+    'detected': true,
+    'detectionStatus': 'detected',
+    'field': points == 60 ? 'T20' : 'S$points',
+    'sector': points == 60 ? 20 : points,
+    'multiplier': points == 60 ? 3 : 1,
+    'score': points,
+    'hit': {
+      'x': boardHit?.dx ?? (points == 60 ? 500 : 500 + points * 4),
+      'y': boardHit?.dy ?? (points == 60 ? 245 : 400 + points * 4),
+    },
+    'imageHit': {'x': 200, 'y': 100},
+    'tipSource': geometry ? 'geometry' : 'model',
+    'peakStrength': geometry ? null : 0.85,
+    'confidence': 0.90,
+    'confirmedFrames': 3,
+  }),
+  200,
+);
+
+http.Response _noDart() => http.Response(
+  '{"success":true,"calibrationId":"cal","detected":false,'
+  '"detectionStatus":"noNewDart","detectionReason":"noImageChange"}',
+  200,
 );
 
 Future<void> _tap(WidgetTester tester, Finder finder) async {
@@ -42,20 +110,12 @@ Future<void> _enterManualScore(WidgetTester tester, String points) async {
 
 void main() {
   testWidgets(
-    'calibration, retake, manual fallback and a fresh baseline on player change',
+    'live calibration, ordered frames and one score update after three darts',
     (tester) async {
-      final photos = [
-        _frame(0),
-        _frame(1),
-        _frame(2),
-        _frame(3),
-        _frame(4),
-        _frame(5),
-        _frame(1),
-      ];
-      final queue = Queue<BoardPhoto>.of(photos);
-      final captures = <String>[];
-      final pairs = [(0, 1), (0, 2), (2, 3), (3, 4), (5, 6)];
+      final camera = FakeCamera(tester);
+      final pairs = [(0, 1), (1, 2), (2, 3), (0, 5), (0, 4), (4, 5)];
+      final second = Completer<http.Response>();
+      final third = Completer<http.Response>();
       var requests = 0;
       Map<String, dynamic>? calibrationBody;
       final api = DartApi(
@@ -64,64 +124,52 @@ void main() {
             calibrationBody = jsonDecode(req.body) as Map<String, dynamic>;
             return http.Response('{"success":true,"calibrationId":"cal"}', 200);
           }
-          expect(req.url.path, '/api/score');
-          final (before, after) = pairs[requests];
+          expectSync(req.url.path, '/api/score');
+          final (before, after) = pairs[requests++];
           final body = latin1.decode(req.bodyBytes);
+          expectSync(
+            RegExp('name="additionalFrames"').allMatches(body).length,
+            2,
+          );
           final parts = body.split('name="before"')[1].split('name="after"');
-          expect(parts[0], contains(latin1.decode(photos[before].bytes)));
-          expect(parts[1], contains(latin1.decode(photos[after].bytes)));
+          expectSync(parts[0], contains(latin1.decode(_photo(before).bytes)));
+          expectSync(parts[1], contains(latin1.decode(_photo(after).bytes)));
           if (before == 0) {
-            expect(body, isNot(contains('name="reference"')));
+            expectSync(body, isNot(contains('name="reference"')));
           } else {
             final reference = body.split('name="reference"')[1];
-            expect(reference, contains(latin1.decode(photos[0].bytes)));
+            expectSync(reference, contains(latin1.decode(_photo(0).bytes)));
           }
-          requests++;
-          if (requests == 2) {
-            return http.Response.bytes(
-              utf8.encode('{"detail":"Nie udało się wyrównać zdjęć"}'),
-              422,
-            );
-          }
-          final points = switch (requests) {
-            1 => 60,
-            4 => 10,
-            _ => 0,
+          return switch (requests) {
+            1 => _detected(60),
+            2 => second.future,
+            3 => third.future,
+            5 => _noDart(),
+            _ => _detected(10),
           };
-          return http.Response(
-            jsonEncode({
-              'success': true,
-              'calibrationId': 'cal',
-              'detected': true,
-              'detectionStatus': 'detected',
-              'field': points == 60 ? 'T20' : (points == 0 ? 'MISS' : 'S10'),
-              'sector': points == 60 ? 20 : points,
-              'multiplier': points == 60 ? 3 : (points == 0 ? 0 : 1),
-              'score': points,
-              'tipSource': requests == 1 ? 'geometry' : 'model',
-            }),
-            200,
-          );
         }),
       );
       addTearDown(api.close);
-      await tester.pumpWidget(
-        MyApp(
-          api: api,
-          capturePhoto: (_, {required title, required instruction}) async {
-            captures.add(title);
-            return queue.removeFirst();
-          },
-        ),
-      );
+      await tester.pumpWidget(MyApp(api: api, cameraBuilder: camera.build));
 
       await _tap(tester, find.text('Nowa gra'));
       await _tap(tester, find.text('501'));
       await _tap(tester, find.text('Przejdź do kalibracji'));
-      await _tap(tester, find.text('Zrób zdjęcie tarczy'));
+      camera.emit(_frame(4, 0, isStable: false));
+      await tester.pump();
+      await _tap(tester, find.text('Zrób zdjęcie do kalibracji'));
+      expect(
+        tester.widget<BoardPhotoView>(find.byType(BoardPhotoView)).photo.bytes,
+        _photo(4).bytes,
+      );
+
+      await _tap(tester, find.text('Ponów zdjęcie'));
+      camera.emit(_frame(0, 0, isStable: false));
+      await tester.pump();
+      await _tap(tester, find.text('Zrób zdjęcie do kalibracji'));
       final viewport = tester.getRect(find.byType(BoardPhotoView));
       final bounds = containedPhotoBounds(
-        photos.first.size,
+        _photo(0).size,
         viewport.size,
       ).shift(viewport.topLeft);
       Future<void> point(double x, double y) async {
@@ -147,85 +195,255 @@ void main() {
       expect(sent[1]['x'], closeTo(360, 0.01));
       expect(sent[2]['y'], closeTo(180, 0.01));
       expect(sent[3]['x'], closeTo(40, 0.01));
-      expect(find.text('Rozgrywka 501'), findsOneWidget);
+      expect(find.byKey(const ValueKey('camera-preview')), findsOneWidget);
 
-      await _tap(tester, find.text('Zrób zdjęcie po rzucie'));
-      expect(find.text('Wynik z analizy: 60 pkt'), findsOneWidget);
-      expect(
-        find.text(
-          'Grot oszacowano z kształtu lotki. Sprawdź zaznaczony punkt.',
-        ),
-        findsOneWidget,
-      );
-      expect(find.text('501 pkt'), findsNWidgets(2));
-      await _tap(tester, find.text('Ponów zdjęcie po rzucie'));
-      expect(find.text('Nie udało się wyrównać zdjęć'), findsOneWidget);
-      expect(find.text('501 pkt'), findsNWidgets(2));
-      await _enterManualScore(tester, '20');
-      expect(find.text('501 pkt'), findsNWidgets(2));
-      await _tap(tester, find.text('Zatwierdź rzut'));
-      expect(find.text('481 pkt'), findsOneWidget);
+      camera.emit(_frame(1, 1, isStable: false));
+      await tester.pumpAndSettle();
+      expect(requests, 0);
 
-      await _tap(tester, find.text('Zrób zdjęcie po rzucie'));
-      expect(find.text('Wynik z analizy: 0 pkt'), findsOneWidget);
-      await _tap(tester, find.text('Zatwierdź rzut'));
-      await _tap(tester, find.text('Zrób zdjęcie po rzucie'));
-      await _tap(tester, find.text('Zatwierdź rzut'));
-      expect(find.text('471 pkt'), findsOneWidget);
+      camera.burst(1, 1);
+      await tester.pumpAndSettle();
+      expect(find.text('Gracz 1 · Lotka 2/3'), findsOneWidget);
+      expect(find.text('501 pkt'), findsNWidgets(2));
+
+      camera.burst(2, 2);
+      await tester.pump();
+      camera.burst(3, 3);
+      await tester.pump();
+      expect(requests, 2);
+      second.complete(_detected(20));
+      await tester.pump();
+      expect(requests, 3);
+      expect(find.text('Gracz 1 · Lotka 3/3'), findsOneWidget);
+      expect(find.text('501 pkt'), findsNWidgets(2));
+
+      third.complete(_detected(10));
+      await tester.pumpAndSettle();
+      expect(find.text('411 pkt'), findsOneWidget);
       expect(find.text('Gracz 2 · Lotka 1/3'), findsOneWidget);
-      await _tap(tester, find.text('Zrób zdjęcie przed rzutem'));
-      await _tap(tester, find.text('Zrób zdjęcie po rzucie'));
-      expect(captures, [
-        'Zdjęcie do kalibracji',
-        ...List.filled(4, 'Zdjęcie po rzucie'),
-        'Zdjęcie przed rzutem',
-        'Zdjęcie po rzucie',
-      ]);
-      expect(requests, 5);
+      expect(find.textContaining('Wyjmij lotki'), findsOneWidget);
+      camera.burst(3, 3);
+      camera.burst(5, 4);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(requests, 4);
+      expect(find.textContaining('Wyjmij lotki'), findsOneWidget);
+      expect(find.text('Gracz 2 · Lotka 1/3'), findsOneWidget);
+
+      camera.burst(4, 0);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Wyjmij lotki'), findsNothing);
+      camera.burst(5, 1);
+      await tester.pumpAndSettle();
+      expect(requests, 6);
+      expect(find.text('Gracz 2 · Lotka 2/3'), findsOneWidget);
+      expect(find.text('501 pkt'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
-  testWidgets('finishing a match shows the winner and returns to the menu', (
+  testWidgets('a periodic scan finds a dart the phone signature misses', (
     tester,
   ) async {
+    final camera = FakeCamera(tester);
+    var requests = 0;
     final api = DartApi(
-      client: MockClient((_) async => throw StateError('unexpected request')),
+      client: MockClient(
+        (_) async => ++requests == 1 ? _noDart() : _detected(20),
+      ),
     );
     addTearDown(api.close);
     await tester.pumpWidget(
       MaterialApp(
-        home: Builder(
-          builder: (context) => Scaffold(
-            body: TextButton(
-              onPressed: () => Navigator.push<void>(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => MatchScreen(
-                    api: api,
-                    capturePhoto: (
-                      _, {
-                      required title,
-                      required instruction,
-                    }) async => null,
-                    calibration: BoardCalibration('cal', _frame(0)),
-                    startingScore: 20,
-                    doubleOut: false,
-                  ),
-                ),
-              ),
-              child: const Text('Menu'),
-            ),
+        home: MatchScreen(
+          api: api,
+          cameraBuilder: camera.build,
+          calibration: LiveCalibration(
+            BoardCalibration('cal', _photo(0)),
+            _frame(0, 0),
           ),
+          startingScore: 301,
+          doubleOut: true,
         ),
       ),
     );
-    await _tap(tester, find.text('Menu'));
-    await _enterManualScore(tester, '20');
-    expect(find.text('20 pkt'), findsNWidgets(2));
-    await _tap(tester, find.text('Zatwierdź rzut'));
-    expect(find.text('Koniec meczu'), findsOneWidget);
-    expect(find.text('Wygrywa gracz 1'), findsOneWidget);
-    await _tap(tester, find.text('Wróć do menu'));
-    expect(find.text('Menu'), findsOneWidget);
+
+    camera.emit(_frame(1, 0, isStable: false));
+    await tester.pump(const Duration(seconds: 2));
+    expect(requests, 0);
+    camera.burst(1, 0);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(requests, 1);
+    expect(find.text('Analiza nie znalazła nowej lotki.'), findsOneWidget);
+    expect(find.text('Gracz 1 · Lotka 1/3'), findsOneWidget);
+
+    camera.burst(2, 0);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(requests, 2);
+    expect(find.text('Zaliczono S20 · 20 pkt.'), findsOneWidget);
+    expect(find.text('Gracz 1 · Lotka 2/3'), findsOneWidget);
+    expect(find.text('301 pkt'), findsNWidgets(2));
+    await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('an ambiguous burst is retried using new frames', (tester) async {
+    final camera = FakeCamera(tester);
+    var requests = 0;
+    final api = DartApi(
+      client: MockClient((_) async {
+        if (++requests == 1) {
+          return http.Response(
+            '{"success":true,"calibrationId":"cal","detected":false,'
+            '"detectionStatus":"uncertain","detectionReason":"multipleCandidateTips"}',
+            200,
+          );
+        }
+        return _detected(4);
+      }),
+    );
+    addTearDown(api.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MatchScreen(
+          api: api,
+          cameraBuilder: camera.build,
+          calibration: LiveCalibration(
+            BoardCalibration('cal', _photo(0)),
+            _frame(0, 0),
+          ),
+          startingScore: 301,
+          doubleOut: true,
+        ),
+      ),
+    );
+
+    camera.burst(1, 1);
+    await tester.pumpAndSettle();
+    expect(find.text('Gracz 1 · Lotka 1/3'), findsOneWidget);
+    expect(
+      find.text('Sprawdzam położenie grotu na kolejnych klatkach.'),
+      findsOneWidget,
+    );
+    camera.burst(2, 1);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(requests, 2);
+    expect(find.text('Zaliczono S4 · 4 pkt.'), findsOneWidget);
+    expect(find.text('Gracz 1 · Lotka 2/3'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'a geometry guess can be corrected and later frames cannot count the same dart again',
+    (tester) async {
+      final camera = FakeCamera(tester);
+      var requests = 0;
+      final api = DartApi(
+        client: MockClient((_) async {
+          requests++;
+          return _detected(
+            11,
+            boardHit: Offset(160 + requests.toDouble(), 505),
+            geometry: requests == 1,
+          );
+        }),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MatchScreen(
+            api: api,
+            cameraBuilder: camera.build,
+            calibration: LiveCalibration(
+              BoardCalibration('cal', _photo(0)),
+              _frame(0, 0),
+            ),
+            startingScore: 301,
+            doubleOut: true,
+          ),
+        ),
+      );
+
+      camera.burst(1, 1);
+      await tester.pumpAndSettle();
+      expect(find.text('Gracz 1 · Lotka 1/3'), findsOneWidget);
+      expect(find.text('Potwierdź S11'), findsOneWidget);
+      final marker = tester
+          .widget<BoardPhotoView>(find.byType(BoardPhotoView))
+          .markers
+          .single;
+      expect(marker.point, const Offset(200, 100));
+      await _enterManualScore(tester, '4');
+      expect(find.text('Gracz 1 · Lotka 2/3'), findsOneWidget);
+
+      for (final image in [2, 3]) {
+        camera.burst(image, 1);
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+      }
+      expect(requests, 3);
+      expect(
+        find.text('Grot pokrywa się z wcześniej zaliczoną lotką.'),
+        findsOneWidget,
+      );
+      expect(find.text('Gracz 1 · Lotka 2/3'), findsOneWidget);
+      expect(find.text('301 pkt'), findsNWidgets(2));
+
+      for (var i = 0; i < 2; i++) {
+        await _tap(tester, find.text('Dodaj pudło'));
+      }
+      expect(find.text('297 pkt'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'a missed dart can be counted and a winning throw ends the turn',
+    (tester) async {
+      final camera = FakeCamera(tester);
+      final api = DartApi(
+        client: MockClient((_) async => throw StateError('unexpected request')),
+      );
+      addTearDown(api.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () => Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => MatchScreen(
+                      api: api,
+                      cameraBuilder: camera.build,
+                      calibration: LiveCalibration(
+                        BoardCalibration('cal', _photo(0)),
+                        _frame(0, 0),
+                      ),
+                      startingScore: 20,
+                      doubleOut: false,
+                    ),
+                  ),
+                ),
+                child: const Text('Menu'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _tap(tester, find.text('Menu'));
+      camera.emit(_frame(0, 0));
+      await _tap(tester, find.text('Dodaj pudło'));
+      expect(find.text('Gracz 1 · Lotka 2/3'), findsOneWidget);
+      expect(find.text('20 pkt'), findsNWidgets(2));
+      await _enterManualScore(tester, '20');
+      expect(find.text('Koniec meczu'), findsOneWidget);
+      expect(find.text('Wygrywa gracz 1'), findsOneWidget);
+      await _tap(tester, find.text('Wróć do menu'));
+      expect(find.text('Menu'), findsOneWidget);
+    },
+  );
 }

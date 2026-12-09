@@ -5,7 +5,9 @@ void main() {
   test('changes players after three darts, including misses', () {
     final match = DartMatch(501, doubleOut: true);
     expect(match.record(const DartThrow(20)), TurnOutcome.continuing);
+    expect(match.remainingFor(0), 501);
     expect(match.record(const DartThrow(0)), TurnOutcome.continuing);
+    expect(match.remainingFor(0), 501);
     expect(match.record(const DartThrow(60)), TurnOutcome.nextPlayer);
     expect(match.player, 1);
     expect(match.dartsThrown, 0);
@@ -13,7 +15,7 @@ void main() {
     expect(match.remainingFor(1), 501);
   });
 
-  test('bust restores the score at the start of the turn', () {
+  test('bust discards uncommitted points from earlier darts', () {
     final match = DartMatch(301, doubleOut: true);
     for (var i = 0; i < 3; i++) {
       match.record(const DartThrow(60));
@@ -23,6 +25,7 @@ void main() {
     }
     expect(match.remainingFor(0), 121);
     match.record(const DartThrow(60));
+    expect(match.remainingFor(0), 121);
     expect(match.record(const DartThrow(60)), TurnOutcome.bust);
     expect(match.remainingFor(0), 121);
     expect(match.player, 1);
