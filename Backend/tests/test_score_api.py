@@ -9,6 +9,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.services.vision.dart_geometry import DartShape
 from app.services.vision.dart_tip_model import TARGET_SIZE
 from app.services.vision.perspective import normalize_board
 
@@ -89,6 +90,58 @@ class ScoreApiTest(TestCase):
         self.assertEqual((result["sector"], result["multiplier"], result["score"]), (20, 3, 60))
         self.assertAlmostEqual(result["imageHit"]["x"], x, delta=1.5)
         self.assertAlmostEqual(result["imageHit"]["y"], y, delta=1.5)
+
+    @patch("app.services.analysis_service.describe_dart_shape")
+    @patch("app.services.analysis_service.predict_heatmap")
+    def test_score_serializes_geometric_candidate_with_numpy_confidence(self, predict, describe):
+        tip = (256, 125)
+        flight = (296, 135)
+        describe.return_value = DartShape(np.float32([tip, flight]), tip, flight, np.float32(0.75))
+        predict.return_value = np.zeros((TARGET_SIZE, TARGET_SIZE), dtype=np.float32)
+
+        _, matrix = normalize_board(self.image, self.points)
+        model_points = np.float64([[tip, flight]])
+        board_points = (model_points + 0.5) * (1000 / TARGET_SIZE) - 0.5
+        start, end = cv2.perspectiveTransform(board_points, np.linalg.inv(matrix))[0].round().astype(int)
+        marked = self.image.copy()
+        cv2.line(marked, tuple(start), tuple(end), (255, 255, 255), 12)
+        _, encoded = cv2.imencode(".png", marked)
+
+        self.client = self.enterContext(TestClient(app, raise_server_exceptions=False))
+        response = self.score(after=("after.png", encoded.tobytes(), "image/png"))
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["tipSource"], "geometry")
+        self.assertEqual(len(result["candidates"]), 1)
+        candidate = result["candidates"][0]
+        self.assertEqual(candidate["tipSource"], "geometry")
+        self.assertIsInstance(candidate["confidence"], float)
+        self.assertAlmostEqual(candidate["confidence"], 0.59, places=6)
+        self.assertEqual(result["confidence"], candidate["confidence"])
+
+    @patch("app.routers.analysis.analyze_board")
+    def test_analysis_serializes_nested_numpy_arrays_and_scalars(self, analyze):
+        analyze.return_value = {
+            "darts": [{
+                "confidence": np.float32(0.625),
+                "coordinates": np.array([[np.int64(10), np.float32(20.5)]], dtype=object),
+                "metadata": [{"accepted": np.bool_(True)}],
+            }],
+        }
+
+        response = self.client.post(
+            "/api/analyze",
+            files={"file": ("board.jpg", self.photo, "image/jpeg")},
+            data={"calibrationId": self.calibration_id},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["darts"], [{
+            "confidence": 0.625,
+            "coordinates": [[10, 20.5]],
+            "metadata": [{"accepted": True}],
+        }])
 
     def test_invalid_images_are_rejected(self):
         for field in ("before", "after"):

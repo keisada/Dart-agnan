@@ -212,9 +212,25 @@ def _validate_resolution(image: np.ndarray, calibration_size: tuple[int, int]) -
         )
 
 
+def _native_json_values(value):
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return _native_json_values(value.tolist())
+    if isinstance(value, dict):
+        return {key: _native_json_values(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_native_json_values(item) for item in value]
+    return value
+
+
 async def _run_analysis(operation, *args) -> dict:
     try:
-        return await run_in_threadpool(operation, *args)
+        result = await run_in_threadpool(operation, *args)
+        # Candidate dictionaries have no nested field types to coerce NumPy scalars.
+        return _native_json_values(result)
     except DartTipModelError as error:
         logger.exception("Błąd modelu grotów lotek")
         raise HTTPException(status_code=503, detail=str(error)) from error
