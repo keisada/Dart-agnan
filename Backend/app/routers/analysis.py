@@ -13,7 +13,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.services.analysis_service import analyze_board, score_throw
+from app.services.analysis_service import analyze_board, check_empty_board, score_throw
 from app.services.vision.config import VISION
 from app.services.vision.dart_tip_model import DartTipModelError
 from app.services.vision.diagnostics import VisionTrace
@@ -71,6 +71,13 @@ class ThrowScoreResponse(BaseModel):
     candidates: list[dict] = Field(default_factory=list)
     framesAnalyzed: int = 1
     confirmedFrames: int = 0
+
+
+class BoardClearResponse(BaseModel):
+    success: bool
+    calibrationId: str
+    boardStatus: Literal["empty", "occupied", "uncertain"]
+    reason: str
 
 
 @router.post("/calibrate")
@@ -305,6 +312,25 @@ async def analyze_image(
         "analysisStatus": "completed",
         **result
     }
+
+
+@router.post("/check-clear", response_model=BoardClearResponse)
+async def check_board_clear(
+    reference: UploadFile = File(..., description="Oryginalne zdjęcie pustej tarczy z kalibracji"),
+    current: UploadFile = File(...),
+    calibrationId: str = Form(...),
+    cameraFrame: str | None = Form(None, max_length=400),
+):
+    trace = VisionTrace.create()
+    empty_image = await _read_image(reference, trace, "reference_input")
+    current_image = await _read_image(current, trace, "current_input")
+    calibration_id, _, size, matrix, source = _load_calibration(calibrationId)
+    _validate_resolution(empty_image, size, "reference")
+    _validate_resolution(current_image, size, "current")
+    _validate_camera(source, cameraFrame)
+    operation = partial(check_empty_board, matrix=matrix, trace=trace)
+    result = await _run_analysis(operation, empty_image, current_image)
+    return {"success": True, "calibrationId": calibration_id, **result}
 
 
 @router.post("/score", response_model=ThrowScoreResponse)

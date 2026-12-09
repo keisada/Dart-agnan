@@ -11,6 +11,7 @@ class BoardFrame {
     this.cameraFrame,
     this.sampleNumber,
     this.stableSampleCount,
+    this.onCalibrated,
   });
 
   final BoardSignature signature;
@@ -19,6 +20,7 @@ class BoardFrame {
   final int? sampleNumber;
   final int? stableSampleCount;
   final Future<BoardPhoto> Function() _encode;
+  final Future<void> Function()? onCalibrated;
   BoardPhoto? _encoded;
 
   String get logId => (sampleNumber ?? identityHashCode(this)).toString();

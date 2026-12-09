@@ -26,6 +26,8 @@ class BoardCalibration {
   final BoardPhoto photo;
 }
 
+enum BoardClearStatus { empty, occupied, uncertain }
+
 class ThrowAnalysis {
   const ThrowAnalysis({
     required this.status,
@@ -182,36 +184,14 @@ class DartApi {
     required BoardPhoto before,
     required BoardPhoto after,
   }) async {
-    final inputs = {'before': before, 'after': after};
     final expected = calibration.photo;
     DetectionConfig.log(
       'api.score',
       'Kalibracja ${expected.width}×${expected.height}, before ${before.width}×${before.height}, '
           'after ${after.width}×${after.height}.',
     );
-    for (final entry in inputs.entries) {
-      final photo = entry.value;
-      if (photo.size != expected.size) {
-        final difference =
-            'oczekiwano ${expected.width}×${expected.height}, otrzymano ${photo.width}×${photo.height}';
-        DetectionConfig.log('api.score', '${entry.key}: $difference.');
-        throw DartApiException(
-          'Rozdzielczość zdjęć różni się od kalibracji ($difference).',
-        );
-      }
-      final differences = cameraGeometryDifferences(
-        expected.cameraFrame,
-        photo.cameraFrame,
-      );
-      if (differences.isNotEmpty) {
-        final detail = differences.join('; ');
-        DetectionConfig.log('api.score', '${entry.key}: $detail.');
-        throw DartApiException(
-          'Klatka ma inną geometrię kamery ($detail).',
-          statusCode: 409,
-        );
-      }
-    }
+    _validateGeometry(expected, before, 'api.score', 'before');
+    _validateGeometry(expected, after, 'api.score', 'after');
     final result = await _send((abort) {
       final request = http.AbortableMultipartRequest(
         'POST',
@@ -227,21 +207,7 @@ class DartApi {
         if (!identical(before, calibration.photo))
           ('reference', calibration.photo),
       ]) {
-        if (photo.bytes.length > 15 * 1024 * 1024) {
-          DetectionConfig.log(
-            'api.score',
-            'Bez POST: pole $name przekracza limit 15 MB.',
-          );
-          throw const DartApiException('Rozmiar zdjęcia przekracza 15 MB.');
-        }
-        request.files.add(
-          http.MultipartFile.fromBytes(
-            name,
-            photo.bytes,
-            filename: '$name.${photo.subtype == 'jpeg' ? 'jpg' : 'png'}',
-            contentType: http.MediaType('image', photo.subtype),
-          ),
-        );
+        request.files.add(_photoPart(name, photo, 'api.score'));
       }
       DetectionConfig.log(
         'api.score',
@@ -250,6 +216,82 @@ class DartApi {
       return request;
     });
     return ThrowAnalysis.fromJson(result, calibration.id);
+  }
+
+  Future<({BoardClearStatus status, String reason})> checkClear({
+    required BoardCalibration calibration,
+    required BoardPhoto current,
+  }) async {
+    _validateGeometry(calibration.photo, current, 'api.clear', 'current');
+    final result = await _send((abort) {
+      final request = http.AbortableMultipartRequest(
+        'POST',
+        _endpoint('check-clear'),
+        abortTrigger: abort,
+      )..fields['calibrationId'] = calibration.id;
+      if (current.cameraFrame case final String source) {
+        request.fields['cameraFrame'] = source;
+      }
+      request.files.addAll([
+        _photoPart('reference', calibration.photo, 'api.clear'),
+        _photoPart('current', current, 'api.clear'),
+      ]);
+      return request;
+    });
+    if (result
+        case {
+          'success': true,
+          'calibrationId': final String id,
+          'boardStatus': final String boardStatus,
+          'reason': final String reason,
+        }
+        when id == calibration.id) {
+      for (final status in BoardClearStatus.values) {
+        if (status.name == boardStatus) return (status: status, reason: reason);
+      }
+    }
+    throw const DartApiException('Serwer zwrócił nieprawidłowy stan tarczy.');
+  }
+
+  void _validateGeometry(
+    BoardPhoto expected,
+    BoardPhoto photo,
+    String step,
+    String field,
+  ) {
+    if (photo.size != expected.size) {
+      final difference =
+          'oczekiwano ${expected.width}×${expected.height}, otrzymano ${photo.width}×${photo.height}';
+      DetectionConfig.log(step, '$field: $difference.');
+      throw DartApiException(
+        'Rozdzielczość zdjęć różni się od kalibracji ($difference).',
+      );
+    }
+    final differences = cameraGeometryDifferences(
+      expected.cameraFrame,
+      photo.cameraFrame,
+    );
+    if (differences.isNotEmpty) {
+      final detail = differences.join('; ');
+      DetectionConfig.log(step, '$field: $detail.');
+      throw DartApiException(
+        'Klatka ma inną geometrię kamery ($detail).',
+        statusCode: 409,
+      );
+    }
+  }
+
+  http.MultipartFile _photoPart(String name, BoardPhoto photo, String step) {
+    if (photo.bytes.length > 15 * 1024 * 1024) {
+      DetectionConfig.log(step, 'Bez POST: pole $name przekracza limit 15 MB.');
+      throw const DartApiException('Rozmiar zdjęcia przekracza 15 MB.');
+    }
+    return http.MultipartFile.fromBytes(
+      name,
+      photo.bytes,
+      filename: '$name.${photo.subtype == 'jpeg' ? 'jpg' : 'png'}',
+      contentType: http.MediaType('image', photo.subtype),
+    );
   }
 
   Future<Map<String, dynamic>> _send(

@@ -12,7 +12,7 @@ void main() {
   const url = String.fromEnvironment('LIVE_API_TEST_URL');
 
   test(
-    'Flutter client reaches live calibration and scoring endpoints',
+    'Flutter client reaches live calibration, scoring and board clear endpoints',
     () async {
       await HttpOverrides.runWithHttpOverrides(() async {
         final api = DartApi(baseUrl: url);
@@ -33,6 +33,11 @@ void main() {
         );
         expect(unchanged.status, 'noNewDart');
         expect(unchanged.score, isNull);
+        final empty = await api.checkClear(
+          calibration: calibration,
+          current: before,
+        );
+        expect(empty.status, BoardClearStatus.empty);
 
         // Draw a controlled change to exercise the real inference path. This
         // checks integration and does not measure accuracy on real darts.
@@ -67,6 +72,14 @@ void main() {
           expect(changed.imageHit, isNotNull);
           expect(changed.confirmedFrames, 1);
         }
+        final notCleared = await api.checkClear(
+          calibration: calibration,
+          current: after,
+        );
+        expect(
+          notCleared.status,
+          anyOf(BoardClearStatus.occupied, BoardClearStatus.uncertain),
+        );
       }, _LiveHttpOverrides());
     },
     skip: url.isEmpty

@@ -66,3 +66,26 @@ def normalize_board(
 
 def resize_points(points: np.ndarray, source_size: int, target_size: int) -> np.ndarray:
     return (np.asarray(points) + 0.5) * (target_size / source_size) - 0.5
+
+
+def resize_matrix(source_size: tuple[int, int], target_size: tuple[int, int]) -> np.ndarray:
+    """Map pixel centers between rasters given as (width, height)."""
+    sx, sy = np.divide(target_size, source_size)
+    return np.float64([[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]])
+
+
+def project_heatmap(heatmap: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    """Resample response values onto a grid of the same size in new coordinates."""
+    height, width = heatmap.shape
+    result = cv2.warpPerspective(heatmap, matrix, (width, height), flags=cv2.INTER_LINEAR)
+
+    # Inverse interpolation alone can weaken or miss a narrow peak. Preserve
+    # each source response in the target pixel containing its projected center.
+    y, x = np.indices(heatmap.shape)
+    denominator = matrix[2, 0] * x + matrix[2, 1] * y + matrix[2, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        target_x = np.rint((matrix[0, 0] * x + matrix[0, 1] * y + matrix[0, 2]) / denominator)
+        target_y = np.rint((matrix[1, 0] * x + matrix[1, 1] * y + matrix[1, 2]) / denominator)
+    inside = (target_x >= 0) & (target_x < width) & (target_y >= 0) & (target_y < height)
+    np.maximum.at(result, (target_y[inside].astype(int), target_x[inside].astype(int)), heatmap[inside])
+    return result

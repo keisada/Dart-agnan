@@ -80,6 +80,7 @@ class _MatchScreenState extends State<MatchScreen> {
   String? _error;
   String? _feedback;
   String? _lastTurn;
+  BoardClearStatus? _clearStatus;
 
   bool get _waitingForClear => _stage == _DetectionStage.waitingForDartRemoval;
 
@@ -184,6 +185,15 @@ class _MatchScreenState extends State<MatchScreen> {
       );
       return;
     }
+    if (_waitingForClear && !frame.isStable) {
+      _trace('clear', 'Klatka ${frame.logId} jest jeszcze niestabilna.');
+      if (requested) {
+        setState(
+          () => _feedback = 'Poczekaj, aż obraz tarczy się ustabilizuje.',
+        );
+      }
+      return;
+    }
     if (!requested &&
         (!frame.isStable ||
             identical(frame, _lastSubmitted) ||
@@ -231,9 +241,19 @@ class _MatchScreenState extends State<MatchScreen> {
     });
     try {
       final reference = _calibration.reference;
-      final before =
-          kind == _ScanKind.clearing ||
-              identical(_baseline, _calibration.emptyBoard)
+      if (kind == _ScanKind.clearing) {
+        final current = await frame.photo();
+        if (!mounted) return;
+        final clear = await widget.api.checkClear(
+          calibration: reference,
+          current: current,
+        );
+        if (!mounted) return;
+        _applyClear(frame, clear.status, clear.reason);
+        return;
+      }
+
+      final before = identical(_baseline, _calibration.emptyBoard)
           ? reference.photo
           : await _baseline.photo();
       final after = await frame.photo();
@@ -281,17 +301,6 @@ class _MatchScreenState extends State<MatchScreen> {
       setState(() => _feedback = 'Diagnostyka · odpowiedź serwera: $detail');
       return;
     }
-    if (scan.kind == _ScanKind.clearing) {
-      if (result.status == 'noNewDart') {
-        setState(() => _startNextTurn(scan.frame));
-      } else if (result.status == 'uncertain') {
-        setState(() => _feedback = _reviewMessage(result.reason));
-      } else {
-        setState(() => _feedback = null);
-      }
-      return;
-    }
-
     final points = result.score;
     if (points != null &&
         DartThrow.isValidScore(points) &&
@@ -431,13 +440,97 @@ class _MatchScreenState extends State<MatchScreen> {
       if (outcome == TurnOutcome.won) return;
 
       _stage = _DetectionStage.waitingForDartRemoval;
+      _clearStatus = null;
       _feedback = null;
+    });
+  }
+
+  bool _isCurrentStableFrame(BoardFrame frame) {
+    final latest = _latest;
+    return frame.isStable &&
+        latest != null &&
+        latest.isStable &&
+        latest.signature.changeFrom(frame.signature) <
+            DetectionConfig.newChange;
+  }
+
+  void _applyClear(BoardFrame frame, BoardClearStatus status, String reason) {
+    _trace('clear', 'Klatka ${frame.logId}: ${status.name}, powód=$reason.');
+    setState(() {
+      _clearStatus = status;
+      switch (status) {
+        case BoardClearStatus.empty:
+          if (_isCurrentStableFrame(frame)) {
+            _startNextTurn(frame);
+          } else {
+            _clearStatus = null;
+            _trace('clear', 'Ponawiam po zmianie obrazu podczas sprawdzania.');
+            _feedback = 'Obraz się zmienił. Sprawdzę tarczę ponownie.';
+          }
+        case BoardClearStatus.occupied:
+          _feedback = 'Na tarczy nadal widać lotkę.';
+        case BoardClearStatus.uncertain:
+          _feedback = switch (reason) {
+            'alignmentFailed' || 'insufficientOverlap' =>
+              'Nie udało się potwierdzić kadru pustej tarczy.',
+            _ => 'Kamera nie potwierdziła opróżnienia tarczy.',
+          };
+      }
+    });
+  }
+
+  Future<void> _confirmEmptyBoard() async {
+    if (!_waitingForClear ||
+        _blockedScan() != null ||
+        _clearStatus != BoardClearStatus.uncertain) {
+      return;
+    }
+    final frame = _latest;
+    if (frame == null || !_isCurrentStableFrame(frame)) {
+      setState(() => _feedback = 'Poczekaj, aż obraz tarczy się ustabilizuje.');
+      return;
+    }
+    setState(() => _editing = true);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Czy tarcza jest pusta?'),
+        content: const Text('Upewnij się, że wszystkie lotki zostały wyjęte.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Anuluj'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Tarcza jest pusta'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _editing = false;
+      if (confirmed == true) {
+        if (_isCurrentStableFrame(frame)) {
+          _trace(
+            'clear',
+            'Użytkownik potwierdził pustą tarczę dla klatki ${frame.logId}.',
+          );
+          _startNextTurn(frame);
+        } else {
+          _trace('clear', 'Odrzucono ręczne potwierdzenie. Obraz się zmienił.');
+          _feedback = 'Obraz się zmienił. Sprawdź tarczę ponownie.';
+        }
+      }
     });
   }
 
   void _startNextTurn(BoardFrame frame) {
     _baseline = frame;
+    _lastSubmitted = frame;
     _dismissed = null;
+    _clearStatus = null;
     _stage = _DetectionStage.waitingForDart;
     _feedback = null;
   }
@@ -581,6 +674,12 @@ class _MatchScreenState extends State<MatchScreen> {
                         ? null
                         : () => _checkLatest(requested: true),
                     child: const Text('Sprawdź pustą tarczę'),
+                  ),
+                if (_waitingForClear &&
+                    _clearStatus == BoardClearStatus.uncertain)
+                  TextButton(
+                    onPressed: _scoring || _editing ? null : _confirmEmptyBoard,
+                    child: const Text('Potwierdź pustą tarczę'),
                   ),
                 if (DetectionConfig.diagnostics)
                   TextButton(

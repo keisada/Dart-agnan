@@ -11,6 +11,7 @@ class VisionConfig:
     difference_threshold: int = 24
     min_component_area: int = 8
     max_changed_fraction: float = 0.15
+    sift_retry_fraction: float = 0.15
     old_edge_radius: int = 3
     old_tip_radius: int = 6
     peak_change_radius: int = 10

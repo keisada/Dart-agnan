@@ -8,8 +8,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from app.services.analysis_service import score_throw
+from app.services.analysis_service import check_empty_board, score_throw
 from app.services.vision.config import VISION
+from app.services.vision.diagnostics import VisionTrace
 from app.services.vision.perspective import calibration_matrix
 
 
@@ -82,8 +83,21 @@ def replay_video(path, calibration, reference=None, sample_ms=150, debug_directo
             ):
                 continue
             last_scan = timestamp
+            if waiting_for_clear:
+                result = check_empty_board(
+                    reference, frame, matrix=matrix, trace=VisionTrace.create(debug_directory),
+                )
+                event = "checkClear"
+                if result["boardStatus"] == "empty":
+                    hits.clear()
+                    baseline, baseline_signature = frame, signature
+                    window.clear()
+                    event = "boardCleared"
+                yield {"time": timestamp, "event": event, **result}
+                continue
+
             result = score_throw(
-                reference if waiting_for_clear else baseline, frame, points, reference,
+                baseline, frame, points, reference,
                 matrix=matrix, additional_frames=[item[0] for item in list(window)[:-1]],
                 debug_directory=debug_directory,
             )
@@ -91,13 +105,7 @@ def replay_video(path, calibration, reference=None, sample_ms=150, debug_directo
             if result["detectionReason"] == "cameraMoved":
                 yield {"time": timestamp, "event": "recalibration", **result}
                 return
-            if waiting_for_clear:
-                if result["detectionStatus"] == "noNewDart":
-                    hits.clear()
-                    baseline, baseline_signature = frame, signature
-                    window.clear()
-                    event = "boardCleared"
-            elif result["detected"]:
+            if result["detected"]:
                 hit = result["hit"]
                 repeated = any(np.hypot(hit["x"] - old["x"], hit["y"] - old["y"]) <= VISION.duplicate_radius_px for old in hits)
                 event = "duplicate" if repeated else "dart"

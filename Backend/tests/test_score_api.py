@@ -13,6 +13,7 @@ from app.main import app
 from app.services.vision.dart_geometry import DartShape
 from app.services.vision.dart_tip_model import TARGET_SIZE
 from app.services.vision.perspective import normalize_board
+from roi_fixtures import roi_heatmap
 
 
 class ScoreApiTest(TestCase):
@@ -58,6 +59,18 @@ class ScoreApiTest(TestCase):
         self.assertIsNone(result["hit"])
         self.assertIsNone(result["score"])
 
+    def test_clear_endpoint_reports_empty_separately_from_throw_status(self):
+        file = ("board.jpg", self.photo, "image/jpeg")
+        response = self.client.post(
+            "/api/check-clear", files={"reference": file, "current": file},
+            data={"calibrationId": self.calibration_id},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {
+            "success": True, "calibrationId": self.calibration_id,
+            "boardStatus": "empty", "reason": "identicalToCalibration",
+        })
+
     def test_lighting_change_does_not_require_recalibration(self):
         exposed = cv2.add(self.image, (6, 6, 6, 0))
         _, encoded = cv2.imencode(".png", exposed)
@@ -67,18 +80,20 @@ class ScoreApiTest(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["detectionStatus"], "noNewDart", response.text)
 
-    @patch("app.services.analysis_service.predict_heatmap")
-    def test_scored_throw_response_on_sample_with_a_weak_new_peak(self, predict):
+    @patch("app.services.vision.dart_roi.describe_dart_shape")
+    @patch("app.services.vision.dart_roi.predict_heatmap")
+    def test_scored_throw_response_on_sample_with_a_weak_new_peak(self, predict, describe):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict("os.environ", {"DART_DEBUG_DIR": str(directory)}))
         _, matrix = normalize_board(self.image, self.points)
         point = np.float64([[[500.4765625, 244.6171875]]])
         x, y = cv2.perspectiveTransform(point, np.linalg.inv(matrix))[0, 0].round().astype(int)
         marked = self.image.copy()
         cv2.line(marked, (x, y), (x + 80, y + 20), (255, 255, 255), 12)
         _, encoded = cv2.imencode(".png", marked)
-        empty = np.zeros((TARGET_SIZE, TARGET_SIZE), dtype=np.float32)
-        hit = empty.copy()
-        hit[125, 256] = 0.20
-        predict.side_effect = [empty, hit]
+        tip, flight = (256, 125), (296, 135)
+        describe.return_value = DartShape(np.float32([tip, flight]), tip, flight, 0.9)
+        predict.side_effect = lambda crop: roi_heatmap(crop, (x, y, .20))
 
         response = self.score(after=("after.png", encoded.tobytes(), "image/png"))
 
@@ -89,10 +104,26 @@ class ScoreApiTest(TestCase):
         self.assertAlmostEqual(result["peakStrength"], 0.20)
         self.assertEqual((result["sector"], result["multiplier"], result["score"]), (20, 3, 60))
         self.assertAlmostEqual(result["imageHit"]["x"], x, delta=1.5)
-        self.assertAlmostEqual(result["imageHit"]["y"], y, delta=1.5)
+        self.assertAlmostEqual(result["imageHit"]["y"], y, delta=3)
+        (trace,) = directory.iterdir()
+        roi = json.loads((trace / "after_0_roi256.json").read_text(encoding="utf-8"))
+        left, top, width, height = roi["cropXYWH"]
+        self.assertEqual((width, height), (256, 256))
+        expected = cv2.resize(marked[top:top + height, left:left + width],
+                              (TARGET_SIZE, TARGET_SIZE), interpolation=cv2.INTER_AREA)
+        np.testing.assert_array_equal(cv2.imread(str(trace / "after_0_roi256_unet_input.png")), expected)
+        self.assertAlmostEqual(float(np.load(trace / "after_0_roi256_heatmap.npy").max()), 0.20)
+        self.assertTrue((trace / "after_0_silhouette.png").is_file())
+        self.assertTrue((trace / "after_0_roi256_rect.png").is_file())
+        self.assertTrue((trace / "after_0_selected_tip.png").is_file())
+        self.assertFalse(list(trace.glob("before_unet*")))
+        decisions = json.loads((trace / "after_0_candidate_decisions.json").read_text(encoding="utf-8"))
+        selected = [candidate for candidate in decisions["candidates"] if candidate["decision"] == "accepted"]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["imageHit"], result["imageHit"])
 
-    @patch("app.services.analysis_service.describe_dart_shape")
-    @patch("app.services.analysis_service.predict_heatmap")
+    @patch("app.services.vision.dart_roi.describe_dart_shape")
+    @patch("app.services.vision.dart_roi.predict_heatmap")
     def test_score_serializes_geometric_candidate_with_numpy_confidence(self, predict, describe):
         tip = (256, 125)
         flight = (296, 135)

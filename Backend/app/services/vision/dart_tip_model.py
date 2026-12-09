@@ -35,7 +35,8 @@ class DartTipPrediction:
 
 
 def find_local_peaks(
-    heatmap, min_val=MIN_CANDIDATE_PEAK, min_dist=15, max_darts=MAX_DARTS, *, candidate_mask=None
+    heatmap, min_val=MIN_CANDIDATE_PEAK, min_dist=15, max_darts=MAX_DARTS, *,
+    candidate_mask=None, relative_threshold=0.25,
 ):
     if float(np.max(heatmap)) < min_val:
         return []
@@ -50,7 +51,7 @@ def find_local_peaks(
     if strengths.size == 0:
         return []
 
-    threshold = float(strengths.max()) * 0.25
+    threshold = float(strengths.max()) * relative_threshold
     candidates = [
         (int(x), int(y), float(strength))
         for x, y, strength in zip(peak_xs, peak_ys, strengths)
@@ -59,12 +60,21 @@ def find_local_peaks(
     candidates.sort(key=lambda candidate: candidate[2], reverse=True)
 
     selected = []
+    blocked = np.zeros(heatmap.shape, dtype=bool)
+    radius = int(np.ceil(min_dist))
+    offsets = np.arange(-radius, radius + 1)
+    disk = offsets[:, None] ** 2 + offsets ** 2 < min_dist ** 2
+    height, width = heatmap.shape
     for x, y, value in candidates:
-        if any(np.hypot(x - px, y - py) < min_dist for px, py, _ in selected):
+        if blocked[y, x]:
             continue
         selected.append((x, y, value))
-        if len(selected) >= max_darts:
+        if max_darts is not None and len(selected) >= max_darts:
             break
+        left, right = max(0, x - radius), min(width, x + radius + 1)
+        top, bottom = max(0, y - radius), min(height, y + radius + 1)
+        start_x, start_y = left - x + radius, top - y + radius
+        blocked[top:bottom, left:right] |= disk[start_y:start_y + bottom - top, start_x:start_x + right - left]
 
     return selected
 
@@ -92,13 +102,17 @@ def interpret_heatmap(heatmap: np.ndarray, valid: np.ndarray | None = None) -> D
     return DartTipPrediction("detected", peaks=accepted)
 
 
-def predict_heatmap(image: np.ndarray) -> np.ndarray:
-    global _model
-
+def resize_model_image(image: np.ndarray) -> np.ndarray:
     if image.ndim != 3 or image.shape[2] != 3 or image.size == 0 or image.dtype != np.uint8:
         raise ValueError("Model wymaga niepustego obrazu BGR z trzema kanałami uint8")
 
-    resized = cv2.resize(image, (TARGET_SIZE, TARGET_SIZE), interpolation=cv2.INTER_AREA)
+    return cv2.resize(image, (TARGET_SIZE, TARGET_SIZE), interpolation=cv2.INTER_AREA)
+
+
+def predict_heatmap(image: np.ndarray) -> np.ndarray:
+    global _model
+
+    resized = resize_model_image(image)
     rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
     inputs = rgb[np.newaxis].astype(np.float32) / 255.0
 

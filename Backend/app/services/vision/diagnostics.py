@@ -52,6 +52,12 @@ class VisionTrace:
         except OSError:
             logger.exception("Nie udało się zapisać oryginalnej klatki %s", name)
 
+    def array(self, name, values):
+        try:
+            np.save(self.path / f"{name}.npy", values, allow_pickle=False)
+        except OSError:
+            logger.exception("Nie udało się zapisać tablicy diagnostycznej %s", name)
+
     def metadata(self, name, **details):
         try:
             (self.path / f"{name}.json").write_text(

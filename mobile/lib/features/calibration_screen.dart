@@ -108,6 +108,8 @@ class _CalibrationScreenState extends State<CalibrationScreen> {
     });
     try {
       final calibration = await widget.api.calibrate(photo, List.of(_points));
+      if (!mounted) return;
+      await reference.onCalibrated?.call();
       if (mounted) {
         Navigator.pop(context, LiveCalibration(calibration, reference));
       }
