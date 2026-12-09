@@ -1,3 +1,4 @@
+import argparse
 import os
 import glob
 import cv2
@@ -10,10 +11,12 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DATASET_DIR = os.path.join(SCRIPT_DIR, "dataset")
 MODEL_SAVE_PATH = os.path.join(SCRIPT_DIR, "dart_unet_model.keras")
+FINE_TUNED_MODEL_SAVE_PATH = os.path.join(DATASET_DIR, "dart_unet_finetuned.keras")
 
 BATCH_SIZE = 4
 EPOCHS = 25
 LEARNING_RATE = 5e-4
+FINE_TUNE_LEARNING_RATE = 5e-5
 IMG_SIZE = (512, 512)
 
 # =====================================================================
@@ -129,7 +132,7 @@ def create_tf_dataset(split, batch_size=4, shuffle=True):
 # =====================================================================
 # 4. Main Training
 # =====================================================================
-def main():
+def main(*, fine_tune=False):
     print("=" * 65)
     print("    DART-AGNAN - TRENING U-NET (DICE LOSS + BATCHNORM)")
     print("=" * 65)
@@ -148,16 +151,24 @@ def main():
     print(f" Funkcja straty: Dice Loss + Weighted BCE (Wymusza szukanie grotow!)")
     print("=" * 65)
 
-    model = build_unet(input_shape=(IMG_SIZE[0], IMG_SIZE[1], 3))
+    if fine_tune:
+        model = keras.models.load_model(MODEL_SAVE_PATH, compile=False)
+        save_path = FINE_TUNED_MODEL_SAVE_PATH
+        learning_rate = FINE_TUNE_LEARNING_RATE
+    else:
+        model = build_unet(input_shape=(IMG_SIZE[0], IMG_SIZE[1], 3))
+        save_path = MODEL_SAVE_PATH
+        learning_rate = LEARNING_RATE
+
     model.compile(
-        optimizer=keras.optimizers.Adam(learning_rate=LEARNING_RATE),
+        optimizer=keras.optimizers.Adam(learning_rate=learning_rate),
         loss=bce_dice_loss,
         metrics=[dice_metric]
     )
 
     callbacks = [
         keras.callbacks.ModelCheckpoint(
-            MODEL_SAVE_PATH,
+            save_path,
             monitor="val_loss",
             save_best_only=True,
             verbose=1
@@ -185,7 +196,13 @@ def main():
         callbacks=callbacks
     )
 
-    print(f"\n[SUKCES] Trening zakonczony! Najlepszy model zapisany w: {MODEL_SAVE_PATH}")
+    print(f"\n[SUKCES] Trening zakonczony! Najlepszy model zapisany w: {save_path}")
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Trenuj model lokalizujacy groty lotek.")
+    parser.add_argument(
+        "--fine-tune",
+        action="store_true",
+        help="Doucz aktualny model i zapisz wynik w osobnym pliku w katalogu dataset.",
+    )
+    main(fine_tune=parser.parse_args().fine_tune)

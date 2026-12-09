@@ -9,8 +9,8 @@ import 'package:flutter/services.dart';
 
 import '../board_frame.dart';
 import '../board_photo.dart';
+import '../captured_pixels.dart';
 import '../detection_config.dart';
-import '../frame_geometry.dart';
 
 typedef BoardCameraBuilder = Widget Function(ValueChanged<BoardFrame> onFrame);
 
@@ -33,7 +33,10 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
   bool _rendering = false;
   bool _foreground = true;
   bool _disposed = false;
+  bool _lockAfterCalibration = false;
   int _generation = 0;
+  int _sampleNumber = 0;
+  int _throttledSamples = 0;
 
   Widget buildPreview(ValueChanged<BoardFrame> onFrame) =>
       LiveBoardCamera(session: this, onFrame: onFrame);
@@ -41,14 +44,25 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
   void _subscribe(ValueChanged<BoardFrame> listener) {
     _idle?.cancel();
     _listeners.add(listener);
+    DetectionConfig.log(
+      'camera',
+      'Podłączono odbiorcę, razem ${_listeners.length}.',
+    );
     unawaited(_open());
   }
 
   void _unsubscribe(ValueChanged<BoardFrame> listener) {
     _listeners.remove(listener);
+    DetectionConfig.log(
+      'camera',
+      'Odłączono odbiorcę, razem ${_listeners.length}.',
+    );
     if (_listeners.isEmpty && !_disposed) {
       // Navigation between calibration and match briefly replaces the preview widget.
-      _idle = Timer(const Duration(milliseconds: 600), _release);
+      _idle = Timer(const Duration(milliseconds: 600), () {
+        _lockAfterCalibration = false;
+        _release();
+      });
     }
   }
 
@@ -86,7 +100,7 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
       final isAndroid = defaultTargetPlatform == TargetPlatform.android;
       candidate = CameraController(
         camera,
-        ResolutionPreset.high,
+        ResolutionPreset.veryHigh,
         enableAudio: false,
         imageFormatGroup: isAndroid
             ? ImageFormatGroup.yuv420
@@ -106,10 +120,22 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
         (image) => _sample(image, camera.name, rotation, zoom, generation),
       );
       if (!_required || generation != _generation) return;
+      if (_lockAfterCalibration) {
+        await _applyCameraLocks(candidate);
+        if (!_required || generation != _generation) return;
+      }
       _camera = camera;
       _controller = candidate;
+      DetectionConfig.log(
+        'camera',
+        'Strumień dostępny, generation=$generation.',
+      );
       unawaited(_keepScreenOn(true));
-    } catch (error) {
+    } catch (error, stack) {
+      DetectionConfig.log(
+        'camera',
+        'Błąd uruchamiania strumienia: $error\n$stack',
+      );
       if (_required) _error = 'Nie udało się uruchomić kamery: $error';
     } finally {
       if (!identical(_controller, candidate)) await candidate?.dispose();
@@ -124,6 +150,25 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _lockCameraSettings() async {
+    _lockAfterCalibration = true;
+    final controller = _controller;
+    if (controller != null) await _applyCameraLocks(controller);
+  }
+
+  Future<void> _applyCameraLocks(CameraController controller) async {
+    try {
+      await controller.setFocusMode(FocusMode.locked);
+    } catch (error) {
+      DetectionConfig.log('camera', 'Blokada ostrości niedostępna: $error');
+    }
+    try {
+      await controller.setExposureMode(ExposureMode.locked);
+    } catch (error) {
+      DetectionConfig.log('camera', 'Blokada ekspozycji niedostępna: $error');
+    }
+  }
+
   void _sample(
     CameraImage image,
     String lens,
@@ -131,41 +176,79 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
     double zoom,
     int generation,
   ) {
-    if (!_required || generation != _generation || _controller == null) return;
-    if (_clock.elapsedMilliseconds < DetectionConfig.samplingIntervalMs) return;
+    if (!_required || generation != _generation || _controller == null) {
+      DetectionConfig.log(
+        'sample',
+        'Pominięto callback: required=$_required, generation=$generation/$_generation, controller=${_controller != null}.',
+      );
+      return;
+    }
+    if (_clock.elapsedMilliseconds < DetectionConfig.samplingIntervalMs) {
+      _throttledSamples++;
+      return;
+    }
     _clock.reset();
-    final geometry = FrameGeometry(image.width, image.height, rotation);
     final source =
         'lens=$lens;raw=${image.width}x${image.height};rotation=$rotation;'
         'format=${image.format.group.name};crop=full;zoom=$zoom';
-    final signature = _signature(image);
-    final frame = BoardFrame(
-      signature,
-      () => _encode(image, geometry, source),
-      isStable: _stability.sample(signature),
-      cameraFrame: source,
-    );
-    for (final listener in List.of(_listeners)) {
-      listener(frame);
+    final number = ++_sampleNumber;
+    final skipped = _throttledSamples;
+    _throttledSamples = 0;
+    try {
+      final pixels = CapturedPixels.copy(image, rotation);
+      final geometry = pixels.geometry;
+      final signature = _signature(pixels);
+      final stable = _stability.sample(signature);
+      final frame = BoardFrame(
+        signature,
+        () => _encode(pixels, source),
+        isStable: stable,
+        cameraFrame: source,
+        sampleNumber: number,
+        stableSampleCount: _stability.matchingSamples,
+        onCalibrated: _lockCameraSettings,
+      );
+      final drift = _stability.lastDrift;
+      DetectionConfig.log(
+        'sample',
+        'Klatka $number ${geometry.width}×${geometry.height}, stable=$stable, '
+            'seria=${_stability.matchingSamples}, drift=${drift == null ? 'pierwsza' : DetectionConfig.percent(drift)}, '
+            'odbiorcy=${_listeners.length}, pominięte przez limit próbkowania=$skipped.',
+      );
+      for (final listener in List.of(_listeners)) {
+        try {
+          listener(frame);
+        } catch (error, stack) {
+          DetectionConfig.log(
+            'sample',
+            'Błąd odbiorcy klatki $number: $error\n$stack',
+          );
+        }
+      }
+      if (!_rendering) unawaited(_render(pixels, generation));
+    } catch (error, stack) {
+      DetectionConfig.log(
+        'sample',
+        'Błąd odczytu klatki $number ($source): $error\n$stack',
+      );
+      if (error is FormatException && _error != error.message) {
+        _error = error.message;
+        notifyListeners();
+      }
     }
-    if (!_rendering) unawaited(_render(image, geometry, generation));
   }
 
-  Future<void> _render(
-    CameraImage image,
-    FrameGeometry geometry,
-    int generation,
-  ) async {
+  Future<void> _render(CapturedPixels pixels, int generation) async {
     _rendering = true;
     try {
+      final geometry = pixels.geometry;
       final scale = math.min(
         1.0,
         DetectionConfig.previewLongEdge /
             math.max(geometry.width, geometry.height),
       );
       final preview = await _decodeRgb(
-        image,
-        geometry,
+        pixels,
         (geometry.width * scale).round(),
         (geometry.height * scale).round(),
       );
@@ -175,13 +258,20 @@ class BoardCameraSession extends ChangeNotifier with WidgetsBindingObserver {
       }
       final previous = _preview;
       _preview = preview;
+      _error = null;
       if (previous != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
       }
       notifyListeners();
-    } on FormatException catch (error) {
+    } catch (error, stack) {
+      DetectionConfig.log(
+        'preview',
+        'Błąd przetwarzania podglądu: $error\n$stack',
+      );
       if (!_disposed && generation == _generation) {
-        _error = error.message;
+        _error = error is FormatException
+            ? error.message
+            : 'Błąd przetwarzania klatki kamery.';
         notifyListeners();
       }
     } finally {
@@ -294,46 +384,33 @@ class _LiveBoardCameraState extends State<LiveBoardCamera> {
   );
 }
 
-BoardSignature _signature(CameraImage image) {
+BoardSignature _signature(CapturedPixels pixels) {
   const columns = 128;
   const rows = 96;
   final values = Uint8List(columns * rows);
-  final plane = image.planes.first;
-  final bgra = image.format.group == ImageFormatGroup.bgra8888;
-  final pixelStride = plane.bytesPerPixel ?? (bgra ? 4 : 1);
+  final geometry = pixels.geometry;
   for (var y = 0; y < rows; y++) {
-    final row = (y * image.height ~/ rows) * plane.bytesPerRow;
+    final row = y * geometry.rawHeight ~/ rows;
     for (var x = 0; x < columns; x++) {
-      final pixel = row + (x * image.width ~/ columns) * pixelStride;
-      values[y * columns + x] = bgra
-          ? (29 * plane.bytes[pixel] +
-                    150 * plane.bytes[pixel + 1] +
-                    77 * plane.bytes[pixel + 2]) >>
-                8
-          : plane.bytes[pixel];
+      final column = x * geometry.rawWidth ~/ columns;
+      values[y * columns + x] = pixels.luminanceAt(column, row);
     }
   }
   return BoardSignature(values);
 }
 
-Future<BoardPhoto> _encode(
-  CameraImage raw,
-  FrameGeometry geometry,
-  String source,
-) async {
-  final image = await _decodeRgb(
-    raw,
-    geometry,
-    geometry.width,
-    geometry.height,
-  );
+Future<BoardPhoto> _encode(CapturedPixels pixels, String source) async {
+  final geometry = pixels.geometry;
+  final image = await _decodeRgb(pixels, geometry.width, geometry.height);
   try {
     final png = await image.toByteData(format: ui.ImageByteFormat.png);
     if (png == null) {
       throw const FormatException('Nie udało się zapisać klatki.');
     }
     return BoardPhoto(
-      bytes: png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes),
+      bytes: png.buffer
+          .asUint8List(png.offsetInBytes, png.lengthInBytes)
+          .asUnmodifiableView(),
       width: geometry.width,
       height: geometry.height,
       subtype: 'png',
@@ -345,15 +422,11 @@ Future<BoardPhoto> _encode(
 }
 
 Future<ui.Image> _decodeRgb(
-  CameraImage raw,
-  FrameGeometry geometry,
+  CapturedPixels pixels,
   int width,
   int height,
 ) async {
-  if (raw.format.group != ImageFormatGroup.bgra8888 && raw.planes.length != 3) {
-    throw const FormatException('Nieobsługiwany format obrazu z kamery.');
-  }
-  final rgba = await compute(_toRgba, (raw, geometry, width, height));
+  final rgba = await compute(_toRgba, (pixels, width, height));
   final decoded = Completer<ui.Image>();
   ui.decodeImageFromPixels(
     rgba,
@@ -365,39 +438,7 @@ Future<ui.Image> _decodeRgb(
   return decoded.future;
 }
 
-int _planeAt(Plane plane, int x, int y) =>
-    plane.bytes[y * plane.bytesPerRow + x * (plane.bytesPerPixel ?? 1)];
-
-Uint8List _toRgba((CameraImage, FrameGeometry, int, int) input) {
-  final (raw, geometry, width, height) = input;
-  final rgba = Uint8List(width * height * 4);
-  final bgra = raw.format.group == ImageFormatGroup.bgra8888;
-  final plane = raw.planes.first;
-  for (var y = 0; y < height; y++) {
-    final row = y * geometry.height ~/ height;
-    for (var x = 0; x < width; x++) {
-      final col = x * geometry.width ~/ width;
-      final (sourceX, sourceY) = geometry.sourcePixel(col, row);
-      final output = (y * width + x) * 4;
-      if (bgra) {
-        final pixel = sourceY * plane.bytesPerRow + sourceX * 4;
-        rgba[output] = plane.bytes[pixel + 2];
-        rgba[output + 1] = plane.bytes[pixel + 1];
-        rgba[output + 2] = plane.bytes[pixel];
-      } else {
-        final luma =
-            298 * (_planeAt(plane, sourceX, sourceY) - 16).clamp(0, 255);
-        final u = _planeAt(raw.planes[1], sourceX ~/ 2, sourceY ~/ 2) - 128;
-        final v = _planeAt(raw.planes[2], sourceX ~/ 2, sourceY ~/ 2) - 128;
-        rgba[output] = ((luma + 409 * v + 128) >> 8).clamp(0, 255);
-        rgba[output + 1] = ((luma - 100 * u - 208 * v + 128) >> 8).clamp(
-          0,
-          255,
-        );
-        rgba[output + 2] = ((luma + 516 * u + 128) >> 8).clamp(0, 255);
-      }
-      rgba[output + 3] = 255;
-    }
-  }
-  return rgba;
+Uint8List _toRgba((CapturedPixels, int, int) input) {
+  final (pixels, width, height) = input;
+  return pixels.toRgba(width, height);
 }

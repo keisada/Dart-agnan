@@ -23,8 +23,11 @@ void main() {
     expect(sample.sample(empty), isFalse);
     expect(sample.sample(empty), isFalse);
     expect(sample.sample(dart), isFalse);
+    expect(sample.matchingSamples, 1);
     expect(sample.sample(dart), isFalse);
+    expect(sample.matchingSamples, 2);
     expect(sample.sample(dart), isTrue);
+    expect(sample.matchingSamples, 3);
   });
 
   test('small differences between frames do not block stability', () {

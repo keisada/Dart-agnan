@@ -15,16 +15,16 @@ class AnalyzeBoardTest(TestCase):
 
     @patch("app.services.analysis_service.predict_heatmap")
     def test_scores_three_peaks_in_normalized_coordinates(self, predict_heatmap):
-        self.heatmap[0, 256] = 0.99  # Warp padding outside the source photo.
-        self.heatmap[125, 256] = 0.9
-        self.heatmap[126, 260] = 0.8  # Nearby secondary peak of the same dart.
-        self.heatmap[256, 466] = 0.7
-        self.heatmap[256, 497] = 0.6
+        self.heatmap[233, 0] = 0.99  # Source pixel outside the normalized board image.
+        self.heatmap[113, 250] = 0.9
+        self.heatmap[114, 254] = 0.8  # Nearby secondary peak of the same dart.
+        self.heatmap[233, 443] = 0.7
+        self.heatmap[233, 472] = 0.6
         predict_heatmap.return_value = self.heatmap
 
         result = analyze_board(self.image, self.calibration_points)
 
-        self.assertEqual(predict_heatmap.call_args.args[0].shape, (1000, 1000, 3))
+        self.assertIs(predict_heatmap.call_args.args[0], self.image)
         self.assertTrue(result["calibrated"])
         self.assertEqual(result["scoringCalibration"], "standardRadii")
         self.assertEqual(result["detectionStatus"], "detected")
@@ -49,8 +49,8 @@ class AnalyzeBoardTest(TestCase):
 
     @patch("app.services.analysis_service.predict_heatmap")
     def test_weak_peak_does_not_finalize_a_partial_score(self, predict_heatmap):
-        self.heatmap[125, 256] = 0.9
-        self.heatmap[256, 466] = 0.25
+        self.heatmap[113, 250] = 0.9
+        self.heatmap[233, 443] = 0.25
         predict_heatmap.return_value = self.heatmap
 
         result = analyze_board(self.image, self.calibration_points)

@@ -10,10 +10,11 @@ import numpy as np
 from app.services.analysis_service import _confirm_frames, _unscored_throw, score_throw
 from app.services.vision.config import VISION
 from app.services.vision.dart_candidates import rank_tips
-from app.services.vision.dart_geometry import describe_dart_shape
-from app.services.vision.perspective import calibration_matrix, resize_points
+from app.services.vision.dart_geometry import DartShape, describe_dart_shape
+from app.services.vision.perspective import calibration_matrix, project_heatmap, resize_matrix, resize_points
 from app.services.vision.registration import project
 from replay_darts import load_calibration, replay_video
+from roi_fixtures import roi_heatmap
 
 
 class VisionPipelineTest(TestCase):
@@ -32,6 +33,34 @@ class VisionPipelineTest(TestCase):
             np.testing.assert_allclose(resize_points(board, VISION.board_size, VISION.model_size), peaks)
         with self.assertRaisesRegex(ValueError, "kolejności"):
             calibration_matrix(self.points[::-1], 1000, 1000)
+
+    def test_raw_model_points_project_to_image_and_board_with_pixel_centers(self):
+        model = (512, 512)
+        peaks = np.float64([[349, 160], [211, 290]])
+        for width, height in ((720, 1280), (1920, 1080)):
+            with self.subTest(width=width, height=height):
+                source = (width, height)
+                points = np.float64([[.50, .22], [.84, .48], [.49, .77], [.17, .51]]) * source
+                to_board = calibration_matrix(points, width, height)
+                model_to_image = resize_matrix(model, source)
+                original = (peaks + 0.5) * np.array(source) / model - 0.5
+                np.testing.assert_allclose(project(peaks, model_to_image), original)
+                board = project(original, to_board)
+                np.testing.assert_allclose(project(peaks, to_board @ model_to_image), board)
+                grid_points = resize_points(board, 1000, 512)
+                to_grid = resize_matrix((1000, 1000), model) @ to_board @ model_to_image
+                np.testing.assert_allclose(project(peaks, to_grid), grid_points)
+                np.testing.assert_allclose(project(grid_points, np.linalg.inv(to_grid)), peaks)
+
+    def test_projected_heatmap_keeps_a_narrow_peak_and_excludes_outside_responses(self):
+        heatmap = np.zeros((512, 512), dtype=np.float32)
+        heatmap[170, 190] = 0.20
+        heatmap[40, 4] = 0.99
+        to_grid = np.float64([[0.55, 0.04, -25.4], [0.03, 0.60, 12.2], [0.0001, -0.0002, 1]])
+        projected = project_heatmap(heatmap, to_grid)
+        x, y = np.rint(project((190, 170), to_grid)[0]).astype(int)
+        self.assertEqual(projected[y, x], heatmap[170, 190])
+        self.assertEqual(projected.max(), heatmap[170, 190])
 
     def test_flight_width_handles_tip_facing_outward_and_rejects_an_undirected_shadow(self):
         mask = np.zeros((512, 512), dtype=np.uint8)
@@ -57,16 +86,56 @@ class VisionPipelineTest(TestCase):
         accepted = next(item for item in ranked if item.rejected is None)
         self.assertGreater(accepted.point[0], 410)
 
-    @patch("app.services.analysis_service.estimate_alignment")
-    @patch("app.services.analysis_service.predict_heatmap")
-    def test_hand_sized_occlusion_does_not_run_the_model(self, predict, align):
+    @patch("app.services.vision.dart_roi.predict_heatmap")
+    def test_occlusion_without_reliable_alignment_does_not_run_the_model(self, predict):
         before = np.full((1000, 1000, 3), 80, dtype=np.uint8)
         after = before.copy()
-        after[250:750, 250:750] = (120, 150, 210)
-        align.return_value = (np.eye(3), 100, 95)
+        after[200:800, 200:800] = (120, 150, 210)
         result = score_throw(before, after, self.points)
-        self.assertEqual(result["detectionReason"], "largeImageChange")
+        self.assertEqual(result["detectionReason"], "alignmentFailed")
         predict.assert_not_called()
+
+    @patch("app.services.analysis_service.estimate_alignment")
+    @patch("app.services.vision.dart_roi.predict_heatmap")
+    @patch("app.services.vision.dart_roi.describe_dart_shape")
+    @patch("app.services.analysis_service.board_changes")
+    def test_large_change_with_reliable_alignment_checks_new_tip(self, changes, describe, predict, align):
+        baseline = np.full((1000, 1000, 3), 80, dtype=np.uint8)
+        after = baseline.copy()
+        after[5, 5] = 100
+        align.return_value = (np.eye(3), 120, 115)
+        changes.side_effect = lambda _before, _after, valid: (
+            valid.astype(np.uint8) * 255, valid.astype(np.uint8) * 24,
+        )
+        tip = (256, 125)
+        flight = (296, 135)
+        describe.return_value = DartShape(np.float32([tip, flight]), tip, flight, 0.9)
+        tip_x, tip_y = resize_points(np.asarray(tip), 512, 1000)
+        predict.side_effect = lambda crop: roi_heatmap(crop, (tip_x, tip_y, .85))
+
+        result = score_throw(baseline, after, self.points)
+
+        self.assertEqual(align.call_count, 1)
+        self.assertEqual(predict.call_count, 1)
+        self.assertEqual(result["tipSource"], "model")
+        self.assertEqual(result["field"], "T20")
+
+    def test_persistent_and_unsupported_peaks_do_not_hide_a_weaker_new_tip(self):
+        valid = np.ones((512, 512), dtype=bool)
+        mask = np.zeros_like(valid, dtype=np.uint8)
+        cv2.line(mask, (240, 260), (290, 267), 255, 4)
+        before = np.zeros_like(mask, dtype=np.float32)
+        before[262, 252] = 0.9
+        after = np.zeros_like(before)
+        after[261, 255] = 0.99
+        after[350, 370] = 0.98
+        after[260, 240] = 0.21
+
+        ranked = rank_tips(before, after, valid, mask, mask, None, mask)
+
+        self.assertEqual({candidate.point: candidate.rejected for candidate in ranked}, {
+            (255, 261): "alreadyPresent", (370, 350): "outsideDifference", (240, 260): None,
+        })
 
     @staticmethod
     def candidate(x, score=4, confidence=.8):
@@ -91,33 +160,26 @@ class VisionPipelineTest(TestCase):
         blocked = _unscored_throw("uncertain", "largeImageChange")
         self.assertEqual(_confirm_frames([frame, frame, blocked])["detectionReason"], "largeImageChange")
 
-    @patch("app.services.analysis_service.estimate_alignment")
-    def test_large_camera_shift_requires_recalibration(self, align):
+    @patch("app.services.analysis_service.estimate_alignment", side_effect=AssertionError("SIFT"))
+    def test_lighting_change_does_not_trigger_extra_registration(self, align):
         baseline = np.full((1000, 1000, 3), 80, dtype=np.uint8)
-        shifted = baseline.copy()
-        shifted[0, 0] = 0
-        align.return_value = (np.float64([[1, 0, 85], [0, 1, 0], [0, 0, 1]]), 120, 110)
-        result = score_throw(baseline, shifted, self.points)
-        self.assertEqual(result["detectionReason"], "cameraMoved")
+        result = score_throw(baseline, baseline + 30, self.points)
+        self.assertEqual(result["detectionStatus"], "noNewDart")
+        align.assert_not_called()
 
-    @patch("app.services.analysis_service.estimate_alignment")
-    @patch("app.services.analysis_service.predict_heatmap")
-    def test_new_darts_next_to_existing_darts_then_removal_and_exposure(self, predict, align):
-        align.return_value = (np.eye(3), 100, 95)
+    @patch("app.services.vision.dart_roi.predict_heatmap")
+    def test_new_darts_next_to_existing_darts_then_removal_and_exposure(self, predict):
         reference = np.full((1000, 1000, 3), 65, dtype=np.uint8)
         baseline = reference
-        old = np.zeros((512, 512), dtype=np.float32)
         for x, y, end in [(280, 170, (570, 210)), (380, 185, (860, 370)), (380, 195, (860, 450))]:
             image = baseline.copy()
             tip = resize_points(np.array([x, y]), 512, 1000).round().astype(int)
             cv2.line(image, tuple(tip), end, (235, 235, 235), 5)
-            new = old.copy()
-            new[y, x] = .86
-            predict.side_effect = [old, new, new, new]
-            result = score_throw(baseline, image, self.points, reference, additional_frames=[image.copy(), image.copy()])
+            predict.side_effect = lambda crop: roi_heatmap(crop, (*tip, .86))
+            result = score_throw(baseline, image, self.points, reference)
             self.assertTrue(result["detected"], result)
-            self.assertEqual(result["confirmedFrames"], 3)
-            baseline, old = image, new
+            self.assertEqual(result["confirmedFrames"], 1)
+            baseline = image
         predict.reset_mock()
         cleared = reference + 20
         result = score_throw(baseline, cleared, self.points, reference)

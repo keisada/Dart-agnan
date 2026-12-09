@@ -9,15 +9,45 @@ class BoardFrame {
     this._encode, {
     required this.isStable,
     this.cameraFrame,
+    this.sampleNumber,
+    this.stableSampleCount,
+    this.onCalibrated,
   });
 
   final BoardSignature signature;
   final bool isStable;
   final String? cameraFrame;
+  final int? sampleNumber;
+  final int? stableSampleCount;
   final Future<BoardPhoto> Function() _encode;
+  final Future<void> Function()? onCalibrated;
   BoardPhoto? _encoded;
 
-  Future<BoardPhoto> photo() async => _encoded ??= await _encode();
+  String get logId => (sampleNumber ?? identityHashCode(this)).toString();
+
+  Future<BoardPhoto> photo() async {
+    if (_encoded case final BoardPhoto cached) {
+      DetectionConfig.log('PNG', 'Klatka $logId jest już zakodowana.');
+      return cached;
+    }
+    DetectionConfig.log('PNG', 'Początek kodowania klatki $logId.');
+    try {
+      final photo = await _encode().timeout(
+        DetectionConfig.pngEncodingTimeout,
+        onTimeout: () => throw const FormatException(
+          'Kodowanie klatki PNG trwa zbyt długo.',
+        ),
+      );
+      DetectionConfig.log(
+        'PNG',
+        'Koniec kodowania klatki $logId ${photo.width}×${photo.height}, ${photo.bytes.length} B.',
+      );
+      return _encoded = photo;
+    } catch (error, stack) {
+      DetectionConfig.log('PNG', 'Błąd klatki $logId: $error\n$stack');
+      rethrow;
+    }
+  }
 }
 
 class BoardSignature {
@@ -47,11 +77,17 @@ class BoardSignature {
 class BoardFrameStability {
   BoardSignature? _anchor;
   int _matchingSamples = 0;
+  double? _lastDrift;
+
+  int get matchingSamples => _matchingSamples;
+  double? get lastDrift => _lastDrift;
 
   bool sample(BoardSignature signature) {
     final anchor = _anchor;
-    if (anchor == null ||
-        signature.changeFrom(anchor) >= DetectionConfig.stableDrift) {
+    final drift = _lastDrift = anchor == null
+        ? null
+        : signature.changeFrom(anchor);
+    if (drift == null || drift >= DetectionConfig.stableDrift) {
       _anchor = signature;
       _matchingSamples = 1;
       return false;

@@ -8,14 +8,10 @@ class VisionConfig:
     model_size: int = 512
     board_mask_ratio: float = 0.49
     min_coverage: float = 0.70
-    stationary_motion_px: float = 1.5
-    stationary_residual: float = 2.5
-    max_calibration_motion_px: float = 55.0
-    min_alignment_gain: float = 0.5
-    max_static_error: float = 22.0
     difference_threshold: int = 24
     min_component_area: int = 8
     max_changed_fraction: float = 0.15
+    sift_retry_fraction: float = 0.15
     old_edge_radius: int = 3
     old_tip_radius: int = 6
     peak_change_radius: int = 10
